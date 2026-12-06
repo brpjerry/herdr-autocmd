@@ -65,7 +65,7 @@ regex = "(?i)(?:you['’]ve hit your(?:\\s+[\\w-]+)* limit|5-hour limit reached|
 lines = 25
 source = "recent_unwrapped"
 timing = "parse_reset"
-buffer_seconds = 30
+buffer_seconds = 60
 fallback_delay_seconds = 300
 cooldown_seconds = 60
 only_when_idle = true
@@ -86,7 +86,7 @@ send_mode = "auto"
 | `source` | `"recent_unwrapped"` | Herdr read source: `recent_unwrapped`, `recent`, `visible`, or `detection`. |
 | `timing` | `"immediate"` | `"immediate"`, `"delay"`, or `"parse_reset"`. |
 | `delay_seconds` | `0` | Wait duration when `timing = "delay"`. |
-| `buffer_seconds` | `30` | Extra seconds added after a parsed reset time. |
+| `buffer_seconds` | `60` | Extra seconds added after a parsed reset time. |
 | `fallback_delay_seconds` | *(none)* | Optional fallback delay if `parse_reset` cannot parse a time; omit to skip unparseable matches. |
 | `max_wait_seconds` | `86400` | Maximum allowed wait for a parsed reset time. |
 | `cooldown_seconds` | `60` | Minimum seconds before the same rule can re-trigger on the same pane. |

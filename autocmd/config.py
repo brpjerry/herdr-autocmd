@@ -199,7 +199,7 @@ def parse_config_text(text: str) -> Config:
             minimum=0.0,
         )
         buffer_seconds = _as_float(
-            item.get("buffer_seconds", 30.0),
+            item.get("buffer_seconds", 60.0),
             f"rules[{rule_id}].buffer_seconds",
             minimum=0.0,
         )
