@@ -61,7 +61,7 @@ herdr plugin action invoke herdr-autocmd.init-config
 id = "claude-5h-limit"
 enabled = true
 agents = ["claude"]
-regex = "(?i)(?:you['’]ve hit your(?:\\s+\\w+)? limit|5-hour limit reached|usage limit reached|session limit reached)[^\\n]{0,160}(?:resets\\b|try again\\b|\\|\\d{10}\\b)"
+regex = "(?i)(?:you['’]ve hit your(?:\\s+[\\w-]+)* limit|5-hour limit reached|usage limit reached|session limit reached)[^\\n]{0,160}(?:resets\\b|try again\\b|\\|\\d{10}\\b)"
 lines = 25
 source = "recent_unwrapped"
 timing = "parse_reset"

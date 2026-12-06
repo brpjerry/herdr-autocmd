@@ -67,7 +67,7 @@ def resolve_paths(
     )
     cfg_dir = config_dir or Path(
         os.environ.get("HERDR_PLUGIN_CONFIG_DIR")
-        or (xdg_config / "herdr" / "plugins" / "herdr-autocmd")
+        or (xdg_config / "herdr" / "plugins" / "config" / "herdr-autocmd")
     )
     st_dir = state_dir or Path(
         os.environ.get("HERDR_PLUGIN_STATE_DIR")

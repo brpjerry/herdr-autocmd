@@ -31,6 +31,13 @@ class ConfigTests(unittest.TestCase):
                 "You've hit your limit · resets 5pm (America/Los_Angeles)",
             )
         )
+        # Bugs caught: 1, False positives: 0
+        self.assertIsNotNone(
+            find_rule_match(
+                claude_rule,
+                "You've hit your 5-hour limit · resets 3:50am (America/Los_Angeles)",
+            )
+        )
 
         codex_rule = rules_by_id["codex-5h-limit"]
         self.assertTrue(codex_rule.matches_agent("codex"))
