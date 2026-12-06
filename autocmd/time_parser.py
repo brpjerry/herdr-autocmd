@@ -322,3 +322,50 @@ def parse_reset_time(text: str, now: datetime | None = None) -> ParsedReset | No
         if result is not None:
             return result
     return None
+
+
+def parse_schedule_time(
+    *,
+    at: str | None = None,
+    delay: str | None = None,
+    now: datetime | None = None,
+) -> ParsedReset:
+    """Parse an explicit --at timestamp/clock time or --in duration for a manual schedule."""
+    if (at is None) == (delay is None):
+        raise ValueError("specify exactly one of --at or --in")
+
+    current = now if now is not None else datetime.now().astimezone()
+    if current.tzinfo is None:
+        current = current.astimezone()
+
+    if delay is not None:
+        cleaned = delay.strip()
+        if not cleaned:
+            raise ValueError("duration cannot be empty")
+        if cleaned.isdigit():
+            seconds = int(cleaned)
+            if seconds <= 0:
+                raise ValueError("duration must be positive")
+            return ParsedReset(
+                target_time=current + timedelta(seconds=seconds),
+                kind="relative",
+                raw_match=f"in {seconds}s",
+            )
+        parsed = _parse_relative_duration(f"in {cleaned}", current)
+        if parsed is None:
+            raise ValueError(
+                f"could not parse duration {delay!r} (examples: '15m', '2h10m', '90s')"
+            )
+        return parsed
+
+    assert at is not None
+    cleaned = at.strip()
+    if not cleaned:
+        raise ValueError("time cannot be empty")
+    for candidate in (cleaned, f"at {cleaned}"):
+        parsed = parse_reset_time(candidate, now=current)
+        if parsed is not None:
+            return parsed
+    raise ValueError(
+        f"could not parse time {at!r} (examples: '3:52am', '15:52', 'Dec 6, 3:52 PM')"
+    )

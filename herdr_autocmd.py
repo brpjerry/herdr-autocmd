@@ -6,10 +6,11 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import sys
 
-from autocmd.config import ConfigError, ensure_config_file, load_config
+from autocmd.config import ConfigError, VALID_SEND_MODES, ensure_config_file, load_config
 from autocmd.daemon import (
     _read_json,
     is_watcher_running,
@@ -19,7 +20,15 @@ from autocmd.daemon import (
     stop_watcher,
 )
 from autocmd.engine import compute_due_time, find_rule_match
-from autocmd.time_parser import format_local_datetime
+from autocmd.herdr_client import HerdrConnectionError, HerdrSocketClient
+from autocmd.schedules import (
+    ManualSchedule,
+    add_schedule,
+    load_schedules,
+    new_schedule_id,
+    remove_schedule,
+)
+from autocmd.time_parser import format_local_datetime, parse_schedule_time
 
 ENTRYPOINT_PATH = Path(__file__).resolve()
 
@@ -155,6 +164,95 @@ def cmd_test_match(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_schedule(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    pane_id = (args.pane or os.environ.get("HERDR_PANE_ID") or "").strip()
+    if not pane_id:
+        print(
+            "Error: target pane required (pass --pane PANE_ID or run inside a Herdr pane).",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not args.text and args.send_mode == "agent_prompt":
+        print("Error: text cannot be empty when --send-mode is agent_prompt.", file=sys.stderr)
+        return 2
+
+    now = datetime.now().astimezone()
+    try:
+        parsed = parse_schedule_time(at=args.at, delay=args.delay, now=now)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    terminal_id: str | None = None
+    try:
+        client = HerdrSocketClient(str(paths.socket_path))
+        panes = client.list_panes()
+        matched_pane = next((p for p in panes if p.pane_id == pane_id), None)
+        if matched_pane is None:
+            print(f"Error: pane '{pane_id}' not found in running Herdr session.", file=sys.stderr)
+            return 1
+        terminal_id = matched_pane.terminal_id
+    except HerdrConnectionError:
+        # Allow offline scheduling if explicitly requested; otherwise warn clearly.
+        print(
+            f"Warning: Herdr server at {paths.socket_path} is not reachable; scheduling without live pane validation.",
+            file=sys.stderr,
+        )
+
+    sched = ManualSchedule(
+        id=new_schedule_id(),
+        pane_id=pane_id,
+        terminal_id=terminal_id,
+        send=args.text,
+        send_mode=args.send_mode,
+        due_at=parsed.target_time,
+        created_at=now,
+        only_when_idle=not args.force,
+        reason=f"manual ({parsed.raw_match})",
+    )
+    add_schedule(paths.schedules_path, paths.schedules_lock_path, sched)
+    due_str = format_local_datetime(sched.due_at)
+    print(f"Scheduled {sched.id}: send {sched.send!r} to {sched.pane_id} at {due_str}")
+
+    running, _ = is_watcher_running(paths)
+    if not running:
+        print(
+            "Note: watcher is not currently running for this session; run 'herdr-autocmd start' so it fires on time."
+        )
+    return 0
+
+
+def cmd_schedules(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    schedules = load_schedules(paths.schedules_path, paths.schedules_lock_path)
+    if args.json:
+        print(json.dumps({"schedules": [s.to_dict() for s in schedules]}, indent=2))
+        return 0
+    if not schedules:
+        print("Pending manual schedules: none")
+        return 0
+    print(f"Pending manual schedules ({len(schedules)}):")
+    for s in schedules:
+        print(
+            f"  {s.id}  pane={s.pane_id}  at {format_local_datetime(s.due_at)}  send={s.send!r}  ({s.reason})"
+        )
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    paths = resolve_paths()
+    removed = remove_schedule(
+        paths.schedules_path, paths.schedules_lock_path, args.schedule_id
+    )
+    if removed is None:
+        print(f"No pending schedule found with id '{args.schedule_id}'.", file=sys.stderr)
+        return 1
+    print(f"Cancelled {removed.id} (pane={removed.pane_id}, send={removed.send!r})")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="herdr_autocmd.py",
@@ -191,6 +289,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_test.add_argument("--agent", default=None, help="Simulate pane agent name (e.g. claude)")
     p_test.add_argument("--config", default=None, help="Path to rules.toml")
     p_test.set_defaults(func=cmd_test_match)
+
+    p_sched = sub.add_parser(
+        "schedule", help="Schedule a one-shot message to be sent to a pane at a specific time"
+    )
+    time_group = p_sched.add_mutually_exclusive_group(required=True)
+    time_group.add_argument(
+        "--at",
+        default=None,
+        help="Target time (e.g. '3:52am', '15:52', 'Dec 6, 3:52 PM')",
+    )
+    time_group.add_argument(
+        "--in",
+        dest="delay",
+        default=None,
+        help="Relative delay (e.g. '15m', '2h10m', '90s')",
+    )
+    p_sched.add_argument(
+        "--pane",
+        default=None,
+        help="Target Herdr pane ID (defaults to $HERDR_PANE_ID)",
+    )
+    p_sched.add_argument(
+        "--send-mode",
+        choices=sorted(VALID_SEND_MODES),
+        default="auto",
+        help="How to submit the text (default: auto)",
+    )
+    p_sched.add_argument(
+        "--force",
+        action="store_true",
+        help="Send even if the target pane is currently working",
+    )
+    p_sched.add_argument("text", help="Text to send (followed by Enter)")
+    p_sched.set_defaults(func=cmd_schedule)
+
+    p_scheds = sub.add_parser("schedules", help="List pending manual one-shot schedules")
+    p_scheds.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_scheds.set_defaults(func=cmd_schedules)
+
+    p_cancel = sub.add_parser("cancel", help="Cancel a pending manual schedule by ID")
+    p_cancel.add_argument("schedule_id", help="Schedule ID (e.g. sched-a1b2c3d4)")
+    p_cancel.set_defaults(func=cmd_cancel)
 
     return parser
 

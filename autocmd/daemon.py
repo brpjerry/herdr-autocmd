@@ -20,6 +20,7 @@ from typing import Any
 from .config import Config, ConfigError, ensure_config_file, load_config
 from .engine import AutocmdEngine
 from .herdr_client import HerdrConnectionError, HerdrSocketClient
+from .schedules import load_schedules, remove_schedule
 from .time_parser import format_local_datetime
 
 logger = logging.getLogger("herdr_autocmd")
@@ -38,6 +39,8 @@ class RuntimePaths:
     pid_path: Path
     status_path: Path
     log_path: Path
+    schedules_path: Path
+    schedules_lock_path: Path
 
 
 def _socket_key(socket_path: Path) -> str:
@@ -90,6 +93,8 @@ def resolve_paths(
         pid_path=st_dir / f"watcher-{key}.pid.json",
         status_path=st_dir / f"watcher-{key}.status.json",
         log_path=st_dir / f"watcher-{key}.log",
+        schedules_path=st_dir / f"watcher-{key}.schedules.json",
+        schedules_lock_path=st_dir / f"watcher-{key}.schedules.lock",
     )
 
 
@@ -206,9 +211,9 @@ def _build_status_payload(
     }
 
 
-def _file_mtime(path: Path) -> float | None:
+def _file_mtime_ns(path: Path) -> int | None:
     try:
-        return path.stat().st_mtime
+        return path.stat().st_mtime_ns
     except OSError:
         return None
 
@@ -341,8 +346,19 @@ def run_daemon(
             max_wait_seconds=86400.0,
             rules=(),
         )
-    rules_mtime = _file_mtime(paths.rules_path)
-    engine = AutocmdEngine(config, client)
+    rules_mtime = _file_mtime_ns(paths.rules_path)
+    schedules_mtime: int | None = None
+
+    def _on_schedule_done(schedule_id: str) -> None:
+        nonlocal schedules_mtime
+        remove_schedule(paths.schedules_path, paths.schedules_lock_path, schedule_id)
+        schedules_mtime = _file_mtime_ns(paths.schedules_path)
+
+    engine = AutocmdEngine(config, client, on_manual_schedule_done=_on_schedule_done)
+    initial_schedules = load_schedules(paths.schedules_path, paths.schedules_lock_path)
+    schedules_mtime = _file_mtime_ns(paths.schedules_path)
+    if initial_schedules:
+        engine.sync_manual_schedules(initial_schedules)
 
     _atomic_write_json(
         paths.pid_path,
@@ -388,7 +404,7 @@ def run_daemon(
                 break
 
             # Hot-reload rules.toml when modified.
-            current_mtime = _file_mtime(paths.rules_path)
+            current_mtime = _file_mtime_ns(paths.rules_path)
             if current_mtime is not None and current_mtime != rules_mtime:
                 rules_mtime = current_mtime
                 try:
@@ -407,6 +423,14 @@ def run_daemon(
                         paths.rules_path,
                         exc,
                     )
+
+            # Sync manual one-shot schedules whenever schedules.json changes.
+            current_sched_mtime = _file_mtime_ns(paths.schedules_path)
+            if current_sched_mtime != schedules_mtime:
+                schedules_mtime = current_sched_mtime
+                engine.sync_manual_schedules(
+                    load_schedules(paths.schedules_path, paths.schedules_lock_path)
+                )
 
             try:
                 engine.tick()

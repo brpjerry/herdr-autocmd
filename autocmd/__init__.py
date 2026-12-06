@@ -5,5 +5,6 @@ __all__ = [
     "daemon",
     "engine",
     "herdr_client",
+    "schedules",
     "time_parser",
 ]

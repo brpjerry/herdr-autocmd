@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from .config import Config, Rule
 from .herdr_client import HerdrApiError, HerdrClientProtocol, PaneSnapshot
+from .schedules import ManualSchedule
 from .time_parser import format_local_datetime, parse_reset_time
 
 logger = logging.getLogger("herdr_autocmd")
@@ -39,6 +40,7 @@ class ScheduledAction:
     only_when_idle: bool
     cooldown_seconds: float
     has_agent_filter: bool
+    manual_schedule_id: str | None = None
 
 
 @dataclass
@@ -149,12 +151,15 @@ class AutocmdEngine:
         client: HerdrClientProtocol,
         *,
         now_fn: Callable[[], datetime] | None = None,
+        on_manual_schedule_done: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self.client = client
         self._now_fn = now_fn or (lambda: datetime.now().astimezone())
+        self._on_manual_schedule_done = on_manual_schedule_done
         self._last_pane_signature: dict[str, tuple[int, str, str | None]] = {}
         self._pending: dict[tuple[str, str], ScheduledAction] = {}
+        self._manual_schedules: dict[str, ManualSchedule] = {}
         self._rule_state: dict[tuple[str, str], RulePaneState] = {}
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=50)
 
@@ -170,8 +175,10 @@ class AutocmdEngine:
         # Force a rescan of all panes against the new rules.
         self._last_pane_signature.clear()
         enabled_ids = {r.id for r in config.rules if r.enabled}
-        # Cancel pending actions whose rules were removed or disabled.
-        for key in list(self._pending.keys()):
+        # Cancel pending actions whose rules were removed or disabled (keep manual schedules).
+        for key, action in list(self._pending.items()):
+            if action.manual_schedule_id is not None:
+                continue
             if key[1] not in enabled_ids:
                 removed = self._pending.pop(key)
                 self._record_event(
@@ -180,6 +187,69 @@ class AutocmdEngine:
                     pane_id=removed.pane_id,
                     detail="rule disabled or removed on config reload",
                 )
+
+    def sync_manual_schedules(self, schedules: list[ManualSchedule]) -> None:
+        """Synchronize persistent manual one-shot schedules into the engine."""
+        incoming = {s.id: s for s in schedules}
+        self._manual_schedules = incoming
+
+        # Remove any pending manual actions that were cancelled externally.
+        for key, action in list(self._pending.items()):
+            if (
+                action.manual_schedule_id is not None
+                and action.manual_schedule_id not in incoming
+            ):
+                removed = self._pending.pop(key)
+                self._record_event(
+                    "cancelled",
+                    rule_id=removed.rule_id,
+                    pane_id=removed.pane_id,
+                    detail="manual schedule cancelled",
+                )
+
+        # Add newly created manual schedules (or update existing ones).
+        existing_manual_ids = {
+            a.manual_schedule_id: key
+            for key, a in self._pending.items()
+            if a.manual_schedule_id is not None
+        }
+        for sched in schedules:
+            if sched.id in existing_manual_ids:
+                continue
+            target_key = sched.terminal_id or f"pane:{sched.pane_id}"
+            rule_id = f"schedule:{sched.id}"
+            self._pending[(target_key, rule_id)] = ScheduledAction(
+                terminal_id=sched.terminal_id or "",
+                pane_id=sched.pane_id,
+                rule_id=rule_id,
+                send=sched.send,
+                send_mode=sched.send_mode,
+                due_at=sched.due_at,
+                created_at=sched.created_at,
+                matched_snippet="",
+                reason=sched.reason or "manual schedule",
+                cancel_on_activity=False,
+                only_when_idle=sched.only_when_idle,
+                cooldown_seconds=0.0,
+                has_agent_filter=False,
+                manual_schedule_id=sched.id,
+            )
+            self._record_event(
+                "scheduled",
+                rule_id=rule_id,
+                pane_id=sched.pane_id,
+                detail=(
+                    f"manual schedule {sched.send!r} for "
+                    f"{format_local_datetime(sched.due_at)} ({sched.reason or 'manual'})"
+                ),
+            )
+
+    def _finish_manual_schedule(self, schedule_id: str | None) -> None:
+        if schedule_id is None:
+            return
+        self._manual_schedules.pop(schedule_id, None)
+        if self._on_manual_schedule_done is not None:
+            self._on_manual_schedule_done(schedule_id)
 
     def pending_actions(self) -> list[ScheduledAction]:
         return sorted(self._pending.values(), key=lambda a: a.due_at)
@@ -238,6 +308,9 @@ class AutocmdEngine:
 
     def _reconcile_panes(self, panes_by_term: dict[str, PaneSnapshot]) -> None:
         live_terms = set(panes_by_term.keys())
+        panes_by_id: dict[str, PaneSnapshot] = {
+            p.pane_id: p for p in panes_by_term.values()
+        }
 
         for term_id in list(self._last_pane_signature.keys()):
             if term_id not in live_terms:
@@ -248,9 +321,18 @@ class AutocmdEngine:
                 self._rule_state.pop(key, None)
 
         for key, action in list(self._pending.items()):
-            pane = panes_by_term.get(key[0])
+            pane = panes_by_term.get(action.terminal_id) if action.terminal_id else None
+            if pane is None and action.manual_schedule_id is not None:
+                pane = panes_by_id.get(action.pane_id)
+                if pane is not None:
+                    action.terminal_id = pane.terminal_id
+                    new_key = (pane.terminal_id, action.rule_id)
+                    if new_key != key:
+                        self._pending.pop(key, None)
+                        self._pending[new_key] = action
             if pane is None:
                 self._pending.pop(key, None)
+                self._finish_manual_schedule(action.manual_schedule_id)
                 self._record_event(
                     "cancelled",
                     rule_id=action.rule_id,
@@ -294,6 +376,7 @@ class AutocmdEngine:
 
             if pane.agent_status == "blocked":
                 self._pending.pop(key, None)
+                self._finish_manual_schedule(action.manual_schedule_id)
                 self._record_event(
                     "skipped",
                     rule_id=action.rule_id,
@@ -303,6 +386,7 @@ class AutocmdEngine:
                 continue
 
             self._pending.pop(key, None)
+            self._finish_manual_schedule(action.manual_schedule_id)
             self._execute_action(pane, action, current)
 
     def _scan_pane(

@@ -106,6 +106,12 @@ herdr plugin action invoke herdr-autocmd.start
 herdr plugin action invoke herdr-autocmd.stop
 herdr plugin action invoke herdr-autocmd.restart
 
+# Schedule an arbitrary one-shot message to the current pane (or --pane <id>)
+python3 herdr_autocmd.py schedule --at "3:52am" "Check if the build finished"
+python3 herdr_autocmd.py schedule --in "20m" --pane w1:p2 "continue"
+python3 herdr_autocmd.py schedules
+python3 herdr_autocmd.py cancel sched-a1b2c3d4
+
 # Test a sample message locally against your rules
 python3 herdr_autocmd.py test-match --agent claude "You've hit your limit · resets 5pm (America/Los_Angeles)"
 ```
