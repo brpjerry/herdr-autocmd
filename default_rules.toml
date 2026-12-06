@@ -1,0 +1,91 @@
+# Herdr Autocmd configuration
+# Edit this file to add or customize rules. Changes are hot-reloaded automatically.
+
+# How often (in seconds) to check for updated panes.
+poll_interval_seconds = 2.0
+
+# Default number of bottom lines read from each updated pane.
+default_lines = 25
+
+# Default Herdr pane read source: "recent_unwrapped" | "recent" | "visible" | "detection"
+default_source = "recent_unwrapped"
+
+# Show a Herdr toast notification when an action is scheduled or sent.
+notify = true
+
+# Safety cap (in seconds) for parsed reset times (default: 24 hours).
+max_wait_seconds = 86400
+
+[[rules]]
+id = "claude-5h-limit"
+enabled = true
+description = "Send 'continue' to Claude Code after its 5-hour usage limit resets"
+agents = ["claude"]
+regex = "(?i)(?:you['’]ve hit your(?:\\s+\\w+)? limit|5-hour limit reached|usage limit reached|session limit reached)[^\\n]{0,160}(?:resets\\b|try again\\b|\\|\\d{10}\\b)"
+lines = 25
+source = "recent_unwrapped"
+timing = "parse_reset"
+buffer_seconds = 30
+fallback_delay_seconds = 300
+cooldown_seconds = 60
+only_when_idle = true
+cancel_on_activity = true
+send = "continue"
+send_mode = "auto"
+
+[[rules]]
+id = "codex-5h-limit"
+enabled = true
+description = "Send 'continue' to Codex CLI after its 5-hour usage limit resets"
+agents = ["codex"]
+regex = "(?i)(?:you['’]ve hit your usage limit|usage limit reached|rate limit reached)[\\s\\S]{0,240}(?:try again\\s+(?:at|in)\\b|resets\\b)"
+lines = 25
+source = "recent_unwrapped"
+timing = "parse_reset"
+buffer_seconds = 30
+fallback_delay_seconds = 300
+cooldown_seconds = 60
+only_when_idle = true
+cancel_on_activity = true
+send = "continue"
+send_mode = "auto"
+
+[[rules]]
+id = "gemini-antigravity-limit"
+enabled = true
+description = "Send 'continue' to Gemini CLI / Antigravity after quota resets"
+agents = ["gemini", "agy", "antigravity", "antigravity-cli", "antigravity_cli"]
+regex = "(?i)(?:individual quota reached|quota (?:limit )?reached|usage limit reached|quota will reset)[\\s\\S]{0,200}(?:resets\\s+(?:in|at)\\b|reset\\s+(?:in|after|at)\\b|try again\\s+(?:in|at)\\b)"
+lines = 25
+source = "recent_unwrapped"
+timing = "parse_reset"
+buffer_seconds = 30
+fallback_delay_seconds = 300
+cooldown_seconds = 60
+only_when_idle = true
+cancel_on_activity = true
+send = "continue"
+send_mode = "auto"
+
+# --- Example custom rules (uncomment to enable) ---
+#
+# Immediate response in any pane (substring match):
+# [[rules]]
+# id = "confirm-continue"
+# enabled = true
+# substring = "Press Enter to continue"
+# timing = "immediate"
+# cooldown_seconds = 10
+# only_when_idle = false
+# send = ""
+# send_mode = "pane_input"
+#
+# Fixed delay response:
+# [[rules]]
+# id = "retry-after-1m"
+# enabled = true
+# regex = "(?i)temporary overload, please retry"
+# timing = "delay"
+# delay_seconds = 60
+# cooldown_seconds = 90
+# send = "continue"

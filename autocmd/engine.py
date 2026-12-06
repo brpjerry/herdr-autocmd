@@ -1,0 +1,498 @@
+"""Core matching, deduplication, scheduling, and execution engine for Herdr Autocmd."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+import logging
+from typing import Any, Callable
+
+from .config import Config, Rule
+from .herdr_client import HerdrApiError, HerdrClientProtocol, PaneSnapshot
+from .time_parser import format_local_datetime, parse_reset_time
+
+logger = logging.getLogger("herdr_autocmd")
+
+
+@dataclass(frozen=True)
+class MatchResult:
+    snippet: str
+    parse_window: str
+    match_start: int
+    match_end: int
+    match_count: int
+
+
+@dataclass
+class ScheduledAction:
+    terminal_id: str
+    pane_id: str
+    rule_id: str
+    send: str
+    send_mode: str
+    due_at: datetime
+    created_at: datetime
+    matched_snippet: str
+    reason: str
+    cancel_on_activity: bool
+    only_when_idle: bool
+    cooldown_seconds: float
+    has_agent_filter: bool
+
+
+@dataclass
+class RulePaneState:
+    handled_current_match: bool = False
+    last_matched_snippet: str = ""
+    last_match_count: int = 0
+    last_sent_count_before_match: int = 0
+    cooldown_until: datetime | None = None
+    last_sent_text: str | None = None
+    last_fired_at: datetime | None = None
+
+
+def find_rule_match(rule: Rule, text: str) -> MatchResult | None:
+    """Find the bottom-most match of rule in text, plus trailing lines for reset parsing."""
+    if not text:
+        return None
+
+    last_start = -1
+    last_end = -1
+    count = 0
+
+    if rule.regex is not None:
+        for m in rule.regex.finditer(text):
+            count += 1
+            last_start = m.start()
+            last_end = m.end()
+    elif rule.substring is not None:
+        start = 0
+        sub_len = len(rule.substring)
+        while True:
+            idx = text.find(rule.substring, start)
+            if idx == -1:
+                break
+            count += 1
+            last_start = idx
+            last_end = idx + sub_len
+            start = idx + max(1, sub_len)
+
+    if count == 0:
+        return None
+
+    # Expand to full lines around the bottom-most match for stable deduplication,
+    # and include up to 3 trailing lines so multi-line reset notices (like Gemini/Antigravity) parse cleanly.
+    line_start = text.rfind("\n", 0, last_start) + 1
+    line_end = text.find("\n", last_end)
+    if line_end == -1:
+        line_end = len(text)
+    snippet = " ".join(text[line_start:line_end].split())
+
+    after_text = text[line_start:]
+    after_lines = after_text.splitlines()
+    parse_window = "\n".join(after_lines[:4])
+
+    return MatchResult(
+        snippet=snippet,
+        parse_window=parse_window,
+        match_start=line_start,
+        match_end=line_end,
+        match_count=count,
+    )
+
+
+def compute_due_time(
+    rule: Rule, parse_window: str, now: datetime
+) -> tuple[datetime | None, str]:
+    """Compute when a matched rule should fire and a human-readable reason."""
+    if rule.timing == "immediate":
+        return now, "immediate"
+
+    if rule.timing == "delay":
+        due = now + timedelta(seconds=rule.delay_seconds)
+        return due, f"fixed delay ({int(rule.delay_seconds)}s)"
+
+    if rule.timing == "parse_reset":
+        parsed = parse_reset_time(parse_window, now=now)
+        if parsed is not None:
+            due = parsed.target_time + timedelta(seconds=rule.buffer_seconds)
+            wait_seconds = (due - now).total_seconds()
+            if wait_seconds > rule.max_wait_seconds:
+                return (
+                    None,
+                    f"parsed reset ({parsed.raw_match}) exceeds max_wait_seconds ({int(rule.max_wait_seconds)}s)",
+                )
+            if due < now:
+                due = now
+            return (
+                due,
+                f"parsed '{parsed.raw_match}' + {int(rule.buffer_seconds)}s buffer",
+            )
+        if rule.fallback_delay_seconds is not None:
+            due = now + timedelta(seconds=rule.fallback_delay_seconds)
+            return (
+                due,
+                f"reset time not parsed; fallback delay ({int(rule.fallback_delay_seconds)}s)",
+            )
+        return None, "reset time not parsed and no fallback_delay_seconds configured"
+
+    return None, f"unknown timing mode '{rule.timing}'"
+
+
+class AutocmdEngine:
+    """Watches all panes on a local Herdr server and executes matching rules."""
+
+    def __init__(
+        self,
+        config: Config,
+        client: HerdrClientProtocol,
+        *,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.config = config
+        self.client = client
+        self._now_fn = now_fn or (lambda: datetime.now().astimezone())
+        self._last_pane_signature: dict[str, tuple[int, str, str | None]] = {}
+        self._pending: dict[tuple[str, str], ScheduledAction] = {}
+        self._rule_state: dict[tuple[str, str], RulePaneState] = {}
+        self._recent_events: deque[dict[str, Any]] = deque(maxlen=50)
+
+    def now(self) -> datetime:
+        current = self._now_fn()
+        if current.tzinfo is None:
+            current = current.astimezone()
+        return current
+
+    def update_config(self, config: Config) -> None:
+        """Replace configuration (e.g. after rules.toml hot-reload)."""
+        self.config = config
+        # Force a rescan of all panes against the new rules.
+        self._last_pane_signature.clear()
+        enabled_ids = {r.id for r in config.rules if r.enabled}
+        # Cancel pending actions whose rules were removed or disabled.
+        for key in list(self._pending.keys()):
+            if key[1] not in enabled_ids:
+                removed = self._pending.pop(key)
+                self._record_event(
+                    "cancelled",
+                    rule_id=removed.rule_id,
+                    pane_id=removed.pane_id,
+                    detail="rule disabled or removed on config reload",
+                )
+
+    def pending_actions(self) -> list[ScheduledAction]:
+        return sorted(self._pending.values(), key=lambda a: a.due_at)
+
+    def recent_events(self) -> list[dict[str, Any]]:
+        return list(self._recent_events)
+
+    def next_due_seconds(self) -> float | None:
+        if not self._pending:
+            return None
+        current = self.now()
+        soonest = min(a.due_at for a in self._pending.values())
+        return max(0.0, (soonest - current).total_seconds())
+
+    def _record_event(
+        self, kind: str, *, rule_id: str, pane_id: str, detail: str
+    ) -> None:
+        current = self.now()
+        entry = {
+            "time": format_local_datetime(current),
+            "kind": kind,
+            "rule_id": rule_id,
+            "pane_id": pane_id,
+            "detail": detail,
+        }
+        self._recent_events.append(entry)
+        logger.info("[%s] rule=%s pane=%s %s", kind, rule_id, pane_id, detail)
+
+    def _notify(self, title: str, body: str) -> None:
+        if self.config.notify:
+            self.client.show_notification(title, body)
+
+    def tick(self) -> None:
+        """Run one poll/evaluation/execution cycle across all live panes."""
+        current = self.now()
+        panes = self.client.list_panes()
+        panes_by_term: dict[str, PaneSnapshot] = {p.terminal_id: p for p in panes}
+
+        # 1. Prune closed panes and update pane_ids for moved panes.
+        self._reconcile_panes(panes_by_term)
+
+        # 2. Check activity cancellation and fire any due scheduled actions.
+        self._process_pending(panes_by_term, current)
+
+        # 3. Scan panes whose revision/status/agent changed since last tick.
+        enabled_rules = [r for r in self.config.rules if r.enabled]
+        if not enabled_rules:
+            return
+
+        for pane in panes:
+            sig = (pane.revision, pane.agent_status, pane.agent)
+            if self._last_pane_signature.get(pane.terminal_id) == sig:
+                continue
+            self._last_pane_signature[pane.terminal_id] = sig
+            self._scan_pane(pane, enabled_rules, current)
+
+    def _reconcile_panes(self, panes_by_term: dict[str, PaneSnapshot]) -> None:
+        live_terms = set(panes_by_term.keys())
+
+        for term_id in list(self._last_pane_signature.keys()):
+            if term_id not in live_terms:
+                self._last_pane_signature.pop(term_id, None)
+
+        for key in list(self._rule_state.keys()):
+            if key[0] not in live_terms:
+                self._rule_state.pop(key, None)
+
+        for key, action in list(self._pending.items()):
+            pane = panes_by_term.get(key[0])
+            if pane is None:
+                self._pending.pop(key, None)
+                self._record_event(
+                    "cancelled",
+                    rule_id=action.rule_id,
+                    pane_id=action.pane_id,
+                    detail="pane closed before scheduled action ran",
+                )
+            elif pane.pane_id != action.pane_id:
+                old_id = action.pane_id
+                action.pane_id = pane.pane_id
+                self._record_event(
+                    "retargeted",
+                    rule_id=action.rule_id,
+                    pane_id=action.pane_id,
+                    detail=f"pane moved from {old_id} to {action.pane_id}",
+                )
+
+    def _process_pending(
+        self, panes_by_term: dict[str, PaneSnapshot], current: datetime
+    ) -> None:
+        for key, action in list(self._pending.items()):
+            pane = panes_by_term.get(action.terminal_id)
+            if pane is None:
+                self._pending.pop(key, None)
+                continue
+
+            if action.cancel_on_activity and pane.agent_status == "working":
+                self._pending.pop(key, None)
+                self._record_event(
+                    "cancelled",
+                    rule_id=action.rule_id,
+                    pane_id=pane.pane_id,
+                    detail="pane became active (working) before scheduled send",
+                )
+                continue
+
+            if current < action.due_at:
+                continue
+
+            if action.only_when_idle and pane.agent_status == "working":
+                continue
+
+            if pane.agent_status == "blocked":
+                self._pending.pop(key, None)
+                self._record_event(
+                    "skipped",
+                    rule_id=action.rule_id,
+                    pane_id=pane.pane_id,
+                    detail="pane is blocked on an approval/question dialog; not sending input",
+                )
+                continue
+
+            self._pending.pop(key, None)
+            self._execute_action(pane, action, current)
+
+    def _scan_pane(
+        self, pane: PaneSnapshot, enabled_rules: list[Rule], current: datetime
+    ) -> None:
+        applicable = [
+            r for r in enabled_rules if r.matches_agent(pane.agent, pane.display_agent)
+        ]
+        if not applicable:
+            return
+
+        # Cache reads per (source, lines) so multiple rules targeting the same pane only read once.
+        read_cache: dict[tuple[str, int], str] = {}
+
+        for rule in applicable:
+            key = (pane.terminal_id, rule.id)
+            if key in self._pending:
+                continue
+
+            if rule.only_when_idle and pane.agent_status in ("working", "blocked"):
+                continue
+
+            cache_key = (rule.source, rule.lines)
+            if cache_key not in read_cache:
+                try:
+                    snap = self.client.read_pane(pane.pane_id, rule.source, rule.lines)
+                    read_cache[cache_key] = snap.text
+                except HerdrApiError as exc:
+                    logger.debug(
+                        "pane.read failed for %s (%s): %s", pane.pane_id, rule.id, exc
+                    )
+                    return
+
+            text = read_cache[cache_key]
+            match = find_rule_match(rule, text)
+            state = self._rule_state.setdefault(key, RulePaneState())
+
+            if match is None:
+                state.handled_current_match = False
+                state.last_match_count = 0
+                state.last_sent_count_before_match = 0
+                continue
+
+            if not self._should_trigger(rule, state, match, text, current):
+                # Track shrinking count if older duplicate matches scroll off the top.
+                if match.snippet == state.last_matched_snippet:
+                    state.last_match_count = min(
+                        state.last_match_count, match.match_count
+                    )
+                continue
+
+            sent_count_before = (
+                text[: match.match_start].count(rule.send) if rule.send else 0
+            )
+            due_at, reason = compute_due_time(rule, match.parse_window, current)
+            if due_at is None:
+                state.handled_current_match = True
+                state.last_matched_snippet = match.snippet
+                state.last_match_count = match.match_count
+                state.last_sent_count_before_match = sent_count_before
+                self._record_event(
+                    "ignored",
+                    rule_id=rule.id,
+                    pane_id=pane.pane_id,
+                    detail=reason,
+                )
+                continue
+
+            state.handled_current_match = True
+            state.last_matched_snippet = match.snippet
+            state.last_match_count = match.match_count
+            state.last_sent_count_before_match = sent_count_before
+
+            action = ScheduledAction(
+                terminal_id=pane.terminal_id,
+                pane_id=pane.pane_id,
+                rule_id=rule.id,
+                send=rule.send,
+                send_mode=rule.send_mode,
+                due_at=due_at,
+                created_at=current,
+                matched_snippet=match.snippet,
+                reason=reason,
+                cancel_on_activity=rule.cancel_on_activity,
+                only_when_idle=rule.only_when_idle,
+                cooldown_seconds=rule.cooldown_seconds,
+                has_agent_filter=bool(rule.agents),
+            )
+
+            if due_at <= current:
+                self._execute_action(pane, action, current)
+            else:
+                self._pending[key] = action
+                due_str = format_local_datetime(due_at)
+                detail = f"scheduled {rule.send!r} for {due_str} ({reason})"
+                self._record_event(
+                    "scheduled",
+                    rule_id=rule.id,
+                    pane_id=pane.pane_id,
+                    detail=detail,
+                )
+                self._notify(
+                    f"Autocmd scheduled ({rule.id})",
+                    f"Will send {rule.send!r} to {pane.pane_id} at {due_str}",
+                )
+
+    @staticmethod
+    def _should_trigger(
+        rule: Rule,
+        state: RulePaneState,
+        match: MatchResult,
+        text: str,
+        current: datetime,
+    ) -> bool:
+        if state.cooldown_until is not None and current < state.cooldown_until:
+            return False
+
+        if not state.handled_current_match:
+            return True
+
+        # Different matched line (e.g., new reset time) counts as a new event.
+        if match.snippet != state.last_matched_snippet:
+            return True
+
+        # Same exact matched line repeated more times than before (e.g. a second identical limit hit).
+        if match.match_count > state.last_match_count:
+            return True
+
+        # If we already fired and a NEW occurrence of our sent text now appears ABOVE
+        # the bottom-most match (more times than before we fired), a fresh match arrived.
+        if state.last_sent_text and state.last_fired_at is not None:
+            sent_count_before = text[: match.match_start].count(state.last_sent_text)
+            if sent_count_before > state.last_sent_count_before_match:
+                return True
+
+        return False
+
+    def _execute_action(
+        self, pane: PaneSnapshot, action: ScheduledAction, current: datetime
+    ) -> None:
+        key = (action.terminal_id, action.rule_id)
+        state = self._rule_state.setdefault(key, RulePaneState())
+
+        try:
+            used_method = self._send_to_pane(pane, action)
+        except HerdrApiError as exc:
+            self._record_event(
+                "error",
+                rule_id=action.rule_id,
+                pane_id=pane.pane_id,
+                detail=f"failed to send {action.send!r}: {exc}",
+            )
+            state.cooldown_until = current + timedelta(seconds=action.cooldown_seconds)
+            return
+
+        state.last_fired_at = current
+        state.last_sent_text = action.send
+        state.cooldown_until = current + timedelta(seconds=action.cooldown_seconds)
+        self._record_event(
+            "sent",
+            rule_id=action.rule_id,
+            pane_id=pane.pane_id,
+            detail=f"sent {action.send!r} via {used_method}",
+        )
+        self._notify(
+            f"Autocmd sent ({action.rule_id})",
+            f"Sent {action.send!r} to {pane.pane_id}",
+        )
+
+    def _send_to_pane(self, pane: PaneSnapshot, action: ScheduledAction) -> str:
+        mode = action.send_mode
+        if mode == "pane_input":
+            self.client.send_pane_input(pane.pane_id, action.send)
+            return "pane.send_input"
+
+        if mode == "agent_prompt":
+            self.client.prompt_agent(pane.pane_id, action.send)
+            return "agent.prompt"
+
+        # mode == "auto"
+        if pane.agent and action.send:
+            try:
+                self.client.prompt_agent(pane.pane_id, action.send)
+                return "agent.prompt"
+            except HerdrApiError as exc:
+                # Never fall back to raw pane input if the agent is blocked on an approval dialog.
+                if exc.code == "not_found" and not action.has_agent_filter:
+                    self.client.send_pane_input(pane.pane_id, action.send)
+                    return "pane.send_input"
+                raise
+
+        self.client.send_pane_input(pane.pane_id, action.send)
+        return "pane.send_input"

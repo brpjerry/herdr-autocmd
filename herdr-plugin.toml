@@ -1,0 +1,44 @@
+id = "herdr-autocmd"
+name = "Herdr Autocmd"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Detect text in Herdr panes and automatically send follow-up input in the same pane (e.g., continue after 5-hour limits)."
+platforms = ["linux", "macos"]
+
+[[startup]]
+command = ["python3", "herdr_autocmd.py", "ensure-running"]
+
+[[actions]]
+id = "start"
+title = "Start autocmd watcher"
+description = "Start the background autocmd watcher for the current Herdr session"
+contexts = ["global", "workspace", "pane"]
+command = ["python3", "herdr_autocmd.py", "start"]
+
+[[actions]]
+id = "stop"
+title = "Stop autocmd watcher"
+description = "Stop the background autocmd watcher for the current Herdr session"
+contexts = ["global", "workspace", "pane"]
+command = ["python3", "herdr_autocmd.py", "stop"]
+
+[[actions]]
+id = "restart"
+title = "Restart autocmd watcher"
+description = "Restart the background autocmd watcher and reload rules.toml"
+contexts = ["global", "workspace", "pane"]
+command = ["python3", "herdr_autocmd.py", "restart"]
+
+[[actions]]
+id = "status"
+title = "Show autocmd status"
+description = "Show watcher state, loaded rules, and scheduled actions"
+contexts = ["global", "workspace", "pane"]
+command = ["python3", "herdr_autocmd.py", "status"]
+
+[[actions]]
+id = "init-config"
+title = "Initialize autocmd config"
+description = "Create a starter rules.toml in the plugin config directory if one does not exist"
+contexts = ["global", "workspace", "pane"]
+command = ["python3", "herdr_autocmd.py", "init-config"]

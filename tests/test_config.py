@@ -1,0 +1,126 @@
+"""Tests for configuration loading, seeding, and default starter rules."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import unittest
+
+from autocmd.config import ConfigError, ensure_config_file, load_config, parse_config_text
+from autocmd.engine import find_rule_match
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_RULES = REPO_ROOT / "default_rules.toml"
+
+
+class ConfigTests(unittest.TestCase):
+    # Bugs caught: 0, False positives: 0
+    def test_default_rules_load_and_match_real_agent_messages(self) -> None:
+        cfg = load_config(DEFAULT_RULES)
+        rules_by_id = {r.id: r for r in cfg.rules}
+        self.assertIn("claude-5h-limit", rules_by_id)
+        self.assertIn("codex-5h-limit", rules_by_id)
+        self.assertIn("gemini-antigravity-limit", rules_by_id)
+
+        claude_rule = rules_by_id["claude-5h-limit"]
+        self.assertTrue(claude_rule.matches_agent("claude"))
+        self.assertFalse(claude_rule.matches_agent("codex"))
+        self.assertIsNotNone(
+            find_rule_match(
+                claude_rule,
+                "You've hit your limit · resets 5pm (America/Los_Angeles)",
+            )
+        )
+
+        codex_rule = rules_by_id["codex-5h-limit"]
+        self.assertTrue(codex_rule.matches_agent("codex"))
+        self.assertIsNotNone(
+            find_rule_match(
+                codex_rule,
+                "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at 4:12 PM.",
+            )
+        )
+
+        gemini_rule = rules_by_id["gemini-antigravity-limit"]
+        self.assertTrue(gemini_rule.matches_agent("agy"))
+        self.assertTrue(gemini_rule.matches_agent("gemini"))
+        self.assertIsNotNone(
+            find_rule_match(
+                gemini_rule,
+                "⚠ Individual quota reached. Please upgrade your subscription.\nResets in 2h15m30s.",
+            )
+        )
+
+    # Bugs caught: 0, False positives: 0
+    def test_ensure_config_file_seeds_once_and_preserves_edits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "cfg"
+            path, created = ensure_config_file(cfg_dir, DEFAULT_RULES)
+            self.assertTrue(created)
+            self.assertTrue(path.exists())
+
+            path.write_text("# user customized\n", encoding="utf-8")
+            path2, created2 = ensure_config_file(cfg_dir, DEFAULT_RULES)
+            self.assertEqual(path, path2)
+            self.assertFalse(created2)
+            self.assertEqual(path.read_text(encoding="utf-8"), "# user customized\n")
+
+    # Bugs caught: 0, False positives: 0
+    def test_invalid_configs_raise_config_error(self) -> None:
+        bad_configs = [
+            # Duplicate rule ids
+            """
+            [[rules]]
+            id = "dup"
+            substring = "a"
+            send = "continue"
+            [[rules]]
+            id = "dup"
+            substring = "b"
+            send = "continue"
+            """,
+            # Missing both regex and substring
+            """
+            [[rules]]
+            id = "no-matcher"
+            send = "continue"
+            """,
+            # Both regex and substring
+            """
+            [[rules]]
+            id = "both"
+            regex = "a"
+            substring = "a"
+            send = "continue"
+            """,
+            # Invalid regex
+            """
+            [[rules]]
+            id = "bad-re"
+            regex = "[unclosed"
+            send = "continue"
+            """,
+            # Invalid timing
+            """
+            [[rules]]
+            id = "bad-timing"
+            substring = "x"
+            timing = "tomorrow"
+            send = "continue"
+            """,
+            # Empty send with agent_prompt
+            """
+            [[rules]]
+            id = "empty-prompt"
+            substring = "x"
+            send = ""
+            send_mode = "agent_prompt"
+            """,
+        ]
+        for snippet in bad_configs:
+            with self.assertRaises(ConfigError):
+                parse_config_text(snippet)
+
+
+if __name__ == "__main__":
+    unittest.main()
