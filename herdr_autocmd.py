@@ -449,10 +449,34 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+def _plugin_context_value(key: str) -> str | None:
+    raw = os.environ.get("HERDR_PLUGIN_CONTEXT_JSON")
+    if not raw:
+        return None
+    try:
+        ctx = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(ctx, dict):
+        val = ctx.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def cmd_open_scheduler(args: argparse.Namespace) -> int:
     paths = resolve_paths()
-    raw_default = (args.pane or os.environ.get("HERDR_PANE_ID") or "").strip() or None
-    workspace_id = (os.environ.get("HERDR_WORKSPACE_ID") or "").strip() or None
+    raw_default = (
+        args.pane
+        or os.environ.get("HERDR_PANE_ID")
+        or _plugin_context_value("focused_pane_id")
+        or ""
+    ).strip() or None
+    workspace_id = (
+        os.environ.get("HERDR_WORKSPACE_ID")
+        or _plugin_context_value("workspace_id")
+        or ""
+    ).strip() or None
     client = HerdrSocketClient(str(paths.socket_path))
 
     default_pane = raw_default
@@ -470,22 +494,38 @@ def cmd_open_scheduler(args: argparse.Namespace) -> int:
     if default_pane:
         env["HERDR_AUTOCMD_DEFAULT_PANE"] = default_pane
 
+    # Herdr's plugin.pane.open validates target params per placement:
+    # - overlay / popup: must target the active pane (no workspace_id / target_pane_id)
+    # - split / zoomed: accept target_pane_id (no workspace_id)
+    # - tab: accepts workspace_id (no target_pane_id)
+    placement = args.placement
+    req_workspace_id = workspace_id if placement == "tab" else None
+    req_target_pane_id = default_pane if placement in ("split", "zoomed") else None
+
     try:
         result = client.open_plugin_pane(
             "herdr-autocmd",
             "scheduler",
-            placement=args.placement,
+            placement=placement,
             focus=True,
-            workspace_id=workspace_id,
-            target_pane_id=default_pane,
+            workspace_id=req_workspace_id,
+            target_pane_id=req_target_pane_id,
             env=env or None,
         )
     except (HerdrConnectionError, HerdrApiError) as exc:
         print(f"Error: failed to open scheduler pane: {exc}", file=sys.stderr)
         return 1
 
-    pane_info = result.get("pane") if isinstance(result, dict) else None
-    opened_id = pane_info.get("pane_id") if isinstance(pane_info, dict) else None
+    opened_id: str | None = None
+    if isinstance(result, dict):
+        plugin_pane = result.get("plugin_pane")
+        pane_info = (
+            plugin_pane.get("pane")
+            if isinstance(plugin_pane, dict)
+            else result.get("pane")
+        )
+        if isinstance(pane_info, dict) and pane_info.get("pane_id"):
+            opened_id = str(pane_info["pane_id"])
     if opened_id:
         print(f"Opened herdr-autocmd scheduler pane ({opened_id}).")
     else:
