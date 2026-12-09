@@ -70,7 +70,7 @@ send_mode = "auto"
 [[rules]]
 id = "agy-not-found-404"
 enabled = true
-description = "Send 'continue' to Antigravity after a transient NOT_FOUND (code 404) error"
+description = "Send 'continue' to Antigravity 30s after a transient NOT_FOUND (code 404) error (retries at most once per 60s cooldown)"
 agents = ["agy", "antigravity", "antigravity-cli", "antigravity_cli"]
 substring = "NOT_FOUND (code 404): Requested entity was not found."
 lines = 25
