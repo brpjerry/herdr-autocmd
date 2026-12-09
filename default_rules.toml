@@ -67,6 +67,22 @@ cancel_on_activity = true
 send = "continue"
 send_mode = "auto"
 
+[[rules]]
+id = "agy-not-found-404"
+enabled = true
+description = "Send 'continue' to Antigravity after a transient NOT_FOUND (code 404) error"
+agents = ["agy", "antigravity", "antigravity-cli", "antigravity_cli"]
+substring = "NOT_FOUND (code 404): Requested entity was not found."
+lines = 25
+source = "recent_unwrapped"
+timing = "delay"
+delay_seconds = 30
+cooldown_seconds = 60
+only_when_idle = true
+cancel_on_activity = true
+send = "continue"
+send_mode = "auto"
+
 # --- Example custom rules (uncomment to enable) ---
 #
 # Immediate response in any pane (substring match):
