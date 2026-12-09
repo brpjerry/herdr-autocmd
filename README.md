@@ -6,7 +6,7 @@ A simple, dependency-free [Herdr](https://herdr.dev) plugin that watches all pan
 
 - **Automatic across all local panes & sessions**: Runs via Herdr's `[[startup]]` hook for every local Herdr server on the machine, automatically watching all workspaces, tabs, and newly opened or moved panes.
 - **Manual scheduling for humans & agents**: Schedule arbitrary one-shot text into any pane (by pane ID or live agent name) at an explicit time or relative delay, via CLI (`--json`, `--stdin`, `--no-enter`, `--force`, bulk `cancel`) or the built-in interactive Herdr overlay UI.
-- **Built-in starter rules**: Preconfigured for **Claude Code**, **Codex CLI**, and **Gemini CLI / Antigravity** 5-hour/quota limits.
+- **Built-in starter rules**: Preconfigured for **Claude Code**, **Codex CLI**, and **Gemini CLI / Antigravity** 5-hour/quota limits, plus transient Antigravity `404` retry recovery. (Existing `rules.toml` files are preserved on plugin updates; copy new starter rules from `default_rules.toml` if desired.)
 - **Flexible timing**:
   - `parse_reset`: Parses reset timestamps and durations (e.g., `resets 5pm (America/Los_Angeles)`, `try again at 4:12 PM`, `Resets in 2h15m30s`, `resets Dec 7, 3pm (UTC)`) and waits until reset + a safety buffer.
   - `delay`: Waits a fixed number of seconds after a match.

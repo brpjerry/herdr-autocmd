@@ -21,6 +21,7 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("claude-5h-limit", rules_by_id)
         self.assertIn("codex-5h-limit", rules_by_id)
         self.assertIn("gemini-antigravity-limit", rules_by_id)
+        self.assertIn("agy-not-found-404", rules_by_id)
 
         claude_rule = rules_by_id["claude-5h-limit"]
         self.assertTrue(claude_rule.matches_agent("claude"))
@@ -55,6 +56,23 @@ class ConfigTests(unittest.TestCase):
             find_rule_match(
                 gemini_rule,
                 "⚠ Individual quota reached. Please upgrade your subscription.\nResets in 2h15m30s.",
+            )
+        )
+
+        agy_404_rule = rules_by_id["agy-not-found-404"]
+        for name in ("agy", "antigravity", "antigravity-cli", "antigravity_cli"):
+            self.assertTrue(agy_404_rule.matches_agent(name))
+        self.assertFalse(agy_404_rule.matches_agent("claude"))
+        self.assertEqual(agy_404_rule.timing, "delay")
+        self.assertEqual(agy_404_rule.delay_seconds, 30.0)
+        self.assertEqual(agy_404_rule.cooldown_seconds, 60.0)
+        self.assertTrue(agy_404_rule.only_when_idle)
+        self.assertTrue(agy_404_rule.cancel_on_activity)
+        self.assertEqual(agy_404_rule.send, "continue")
+        self.assertIsNotNone(
+            find_rule_match(
+                agy_404_rule,
+                "Error: NOT_FOUND (code 404): Requested entity was not found.",
             )
         )
 
