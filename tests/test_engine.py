@@ -61,8 +61,13 @@ class FakeHerdrClient:
         self.sent.append(("agent.prompt", pane_id, text))
         return {"type": "agent_prompted"}
 
-    def send_pane_input(self, pane_id: str, text: str) -> dict:
-        self.sent.append(("pane.send_input", pane_id, text))
+    def send_pane_input(
+        self, pane_id: str, text: str, *, press_enter: bool = True
+    ) -> dict:
+        if press_enter:
+            self.sent.append(("pane.send_input", pane_id, text))
+        else:
+            self.sent.append(("pane.send_input:no_enter", pane_id, text))
         return {"type": "ok"}
 
     def show_notification(self, title: str, body: str | None = None) -> None:
@@ -257,7 +262,7 @@ class EngineTests(unittest.TestCase):
         engine.tick()
         self.assertEqual(len(client.read_calls), reads_before)
 
-    # Bugs caught: 0, False positives: 0
+    # Bugs caught: 0, False positives: 1
     def test_shell_pane_uses_pane_send_input_for_immediate_and_delay_rules(self) -> None:
         clock = FakeClock(datetime(2026, 12, 6, 14, 0, 0, tzinfo=LA_TZ))
         client = FakeHerdrClient()

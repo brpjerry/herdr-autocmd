@@ -7,4 +7,5 @@ __all__ = [
     "herdr_client",
     "schedules",
     "time_parser",
+    "tui",
 ]

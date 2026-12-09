@@ -42,3 +42,24 @@ title = "Initialize autocmd config"
 description = "Create a starter rules.toml in the plugin config directory if one does not exist"
 contexts = ["global", "workspace", "pane"]
 command = ["python3", "herdr_autocmd.py", "init-config"]
+
+[[actions]]
+id = "scheduler"
+title = "Schedule pane input"
+description = "Open the interactive scheduler overlay to schedule text input into any Herdr pane"
+contexts = ["global", "workspace", "pane"]
+command = ["python3", "herdr_autocmd.py", "open-scheduler"]
+
+[[actions]]
+id = "schedules"
+title = "List manual schedules"
+description = "Show pending manual scheduled inputs for the current Herdr session"
+contexts = ["global", "workspace", "pane"]
+command = ["python3", "herdr_autocmd.py", "schedules"]
+
+[[panes]]
+id = "scheduler"
+title = "Autocmd Scheduler"
+description = "Interactive scheduler UI for targeting Herdr panes and managing pending manual schedules"
+placement = "overlay"
+command = ["python3", "herdr_autocmd.py", "ui", "--exclude-self"]

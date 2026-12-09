@@ -32,6 +32,30 @@ class PaneSnapshot:
     agent_status: str
     revision: int
     label: str | None = None
+    title: str | None = None
+    cwd: str | None = None
+    focused: bool = False
+    agent_name: str | None = None
+
+
+@dataclass(frozen=True)
+class AgentSnapshot:
+    name: str | None
+    pane_id: str
+    terminal_id: str
+    workspace_id: str
+    tab_id: str
+    agent: str | None
+    display_agent: str | None
+    agent_status: str
+    focused: bool = False
+
+
+@dataclass(frozen=True)
+class ResolvedTarget:
+    pane_id: str
+    terminal_id: str | None
+    agent_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -47,7 +71,9 @@ class HerdrClientProtocol(Protocol):
     def list_panes(self) -> list[PaneSnapshot]: ...
     def read_pane(self, pane_id: str, source: str, lines: int) -> PaneReadSnapshot: ...
     def prompt_agent(self, pane_id: str, text: str) -> dict[str, Any]: ...
-    def send_pane_input(self, pane_id: str, text: str) -> dict[str, Any]: ...
+    def send_pane_input(
+        self, pane_id: str, text: str, *, press_enter: bool = True
+    ) -> dict[str, Any]: ...
     def show_notification(self, title: str, body: str | None = None) -> None: ...
 
 
@@ -129,6 +155,12 @@ class HerdrSocketClient:
         raw_panes = result.get("panes", [])
         panes: list[PaneSnapshot] = []
         for item in raw_panes:
+            title = (
+                item.get("title")
+                or item.get("terminal_title_stripped")
+                or item.get("terminal_title")
+            )
+            cwd = item.get("foreground_cwd") or item.get("cwd")
             panes.append(
                 PaneSnapshot(
                     pane_id=str(item["pane_id"]),
@@ -140,9 +172,39 @@ class HerdrSocketClient:
                     agent_status=str(item.get("agent_status", "unknown")),
                     revision=int(item.get("revision", 0)),
                     label=item.get("label"),
+                    title=str(title) if title else None,
+                    cwd=str(cwd) if cwd else None,
+                    focused=bool(item.get("focused", False)),
                 )
             )
         return panes
+
+    @staticmethod
+    def _parse_agent(item: dict[str, Any]) -> AgentSnapshot:
+        raw_name = item.get("name")
+        return AgentSnapshot(
+            name=str(raw_name).strip() if isinstance(raw_name, str) and raw_name.strip() else None,
+            pane_id=str(item["pane_id"]),
+            terminal_id=str(item["terminal_id"]),
+            workspace_id=str(item["workspace_id"]),
+            tab_id=str(item["tab_id"]),
+            agent=item.get("agent"),
+            display_agent=item.get("display_agent"),
+            agent_status=str(item.get("agent_status", "unknown")),
+            focused=bool(item.get("focused", False)),
+        )
+
+    def list_agents(self) -> list[AgentSnapshot]:
+        result = self.request("agent.list", {})
+        raw_agents = result.get("agents", [])
+        return [self._parse_agent(item) for item in raw_agents if isinstance(item, dict)]
+
+    def get_agent(self, target: str) -> AgentSnapshot:
+        result = self.request("agent.get", {"target": target})
+        agent = result.get("agent")
+        if not isinstance(agent, dict):
+            raise HerdrConnectionError("unexpected agent.get response without agent object")
+        return self._parse_agent(agent)
 
     def read_pane(self, pane_id: str, source: str, lines: int) -> PaneReadSnapshot:
         result = self.request(
@@ -172,14 +234,44 @@ class HerdrSocketClient:
             },
         )
 
-    def send_pane_input(self, pane_id: str, text: str) -> dict[str, Any]:
+    def send_pane_input(
+        self, pane_id: str, text: str, *, press_enter: bool = True
+    ) -> dict[str, Any]:
+        if not press_enter and not text:
+            raise ValueError("text cannot be empty when press_enter is False")
         params: dict[str, Any] = {
             "pane_id": pane_id,
-            "keys": ["enter"],
         }
+        if press_enter:
+            params["keys"] = ["enter"]
         if text:
             params["text"] = text
         return self.request("pane.send_input", params)
+
+    def open_plugin_pane(
+        self,
+        plugin_id: str,
+        entrypoint: str,
+        *,
+        placement: str = "overlay",
+        focus: bool = True,
+        workspace_id: str | None = None,
+        target_pane_id: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "plugin_id": plugin_id,
+            "entrypoint": entrypoint,
+            "placement": placement,
+            "focus": focus,
+        }
+        if workspace_id:
+            params["workspace_id"] = workspace_id
+        if target_pane_id:
+            params["target_pane_id"] = target_pane_id
+        if env:
+            params["env"] = env
+        return self.request("plugin.pane.open", params)
 
     def show_notification(self, title: str, body: str | None = None) -> None:
         params: dict[str, Any] = {"title": title}
@@ -190,3 +282,84 @@ class HerdrSocketClient:
         except (HerdrConnectionError, HerdrApiError):
             # Notifications are best-effort and must never interrupt rule execution.
             pass
+
+
+def list_enriched_panes(client: HerdrSocketClient) -> list[PaneSnapshot]:
+    """Return live panes enriched with any assigned live agent names."""
+    panes = client.list_panes()
+    try:
+        agents = client.list_agents()
+    except HerdrApiError:
+        return panes
+
+    names_by_term: dict[str, str] = {}
+    names_by_pane: dict[str, str] = {}
+    for agent in agents:
+        if agent.name:
+            names_by_term[agent.terminal_id] = agent.name
+            names_by_pane[agent.pane_id] = agent.name
+
+    enriched: list[PaneSnapshot] = []
+    for pane in panes:
+        agent_name = (
+            pane.agent_name
+            or names_by_term.get(pane.terminal_id)
+            or names_by_pane.get(pane.pane_id)
+        )
+        if agent_name != pane.agent_name:
+            enriched.append(
+                PaneSnapshot(
+                    pane_id=pane.pane_id,
+                    terminal_id=pane.terminal_id,
+                    workspace_id=pane.workspace_id,
+                    tab_id=pane.tab_id,
+                    agent=pane.agent,
+                    display_agent=pane.display_agent,
+                    agent_status=pane.agent_status,
+                    revision=pane.revision,
+                    label=pane.label,
+                    title=pane.title,
+                    cwd=pane.cwd,
+                    focused=pane.focused,
+                    agent_name=agent_name,
+                )
+            )
+        else:
+            enriched.append(pane)
+    return enriched
+
+
+def resolve_target_pane(
+    client: HerdrSocketClient, target: str, *, agent_only: bool = False
+) -> ResolvedTarget:
+    """Resolve a pane ID or live Herdr agent name to a live pane target."""
+    cleaned = target.strip()
+    if not cleaned:
+        raise LookupError("target pane or agent name cannot be empty.")
+
+    if not agent_only:
+        panes = client.list_panes()
+        matched_pane = next((p for p in panes if p.pane_id == cleaned), None)
+        if matched_pane is not None:
+            return ResolvedTarget(
+                pane_id=matched_pane.pane_id,
+                terminal_id=matched_pane.terminal_id,
+                agent_name=matched_pane.agent_name,
+            )
+
+    try:
+        agents = client.list_agents()
+    except HerdrApiError:
+        agents = []
+
+    matched_agent = next((a for a in agents if a.name == cleaned), None)
+    if matched_agent is not None:
+        return ResolvedTarget(
+            pane_id=matched_agent.pane_id,
+            terminal_id=matched_agent.terminal_id,
+            agent_name=matched_agent.name,
+        )
+
+    if agent_only:
+        raise LookupError(f"live agent '{cleaned}' not found in running Herdr session.")
+    raise LookupError(f"pane or live agent '{cleaned}' not found in running Herdr session.")

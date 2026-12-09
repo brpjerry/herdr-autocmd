@@ -41,6 +41,9 @@ class ScheduledAction:
     cooldown_seconds: float
     has_agent_filter: bool
     manual_schedule_id: str | None = None
+    press_enter: bool = True
+    target_label: str | None = None
+    deferred_status: str | None = None
 
 
 @dataclass
@@ -233,6 +236,8 @@ class AutocmdEngine:
                 cooldown_seconds=0.0,
                 has_agent_filter=False,
                 manual_schedule_id=sched.id,
+                press_enter=sched.press_enter,
+                target_label=sched.target_label,
             )
             self._record_event(
                 "scheduled",
@@ -261,7 +266,16 @@ class AutocmdEngine:
         if not self._pending:
             return None
         current = self.now()
-        soonest = min(a.due_at for a in self._pending.values())
+        # Exclude actions already past due and deferred on pane state (working/blocked)
+        # so the daemon falls back to normal poll_interval_seconds instead of busy-polling.
+        upcoming = [
+            a.due_at
+            for a in self._pending.values()
+            if a.due_at > current or a.deferred_status is None
+        ]
+        if not upcoming:
+            return None
+        soonest = min(upcoming)
         return max(0.0, (soonest - current).total_seconds())
 
     def _record_event(
@@ -371,12 +385,28 @@ class AutocmdEngine:
             if current < action.due_at:
                 continue
 
+            if action.manual_schedule_id is not None:
+                if action.only_when_idle and pane.agent_status in ("working", "blocked"):
+                    if action.deferred_status != pane.agent_status:
+                        action.deferred_status = pane.agent_status
+                        self._record_event(
+                            "waiting",
+                            rule_id=action.rule_id,
+                            pane_id=pane.pane_id,
+                            detail=f"pane is {pane.agent_status}; waiting until ready before sending scheduled input",
+                        )
+                    continue
+                if self._execute_action(pane, action, current):
+                    self._pending.pop(key, None)
+                    self._finish_manual_schedule(action.manual_schedule_id)
+                continue
+
             if action.only_when_idle and pane.agent_status == "working":
+                action.deferred_status = "working"
                 continue
 
             if pane.agent_status == "blocked":
                 self._pending.pop(key, None)
-                self._finish_manual_schedule(action.manual_schedule_id)
                 self._record_event(
                     "skipped",
                     rule_id=action.rule_id,
@@ -386,7 +416,6 @@ class AutocmdEngine:
                 continue
 
             self._pending.pop(key, None)
-            self._finish_manual_schedule(action.manual_schedule_id)
             self._execute_action(pane, action, current)
 
     def _scan_pane(
@@ -526,25 +555,44 @@ class AutocmdEngine:
 
     def _execute_action(
         self, pane: PaneSnapshot, action: ScheduledAction, current: datetime
-    ) -> None:
-        key = (action.terminal_id, action.rule_id)
-        state = self._rule_state.setdefault(key, RulePaneState())
+    ) -> bool:
+        """Execute a scheduled action. Returns False only if deferred for retry."""
+        state: RulePaneState | None = None
+        if action.manual_schedule_id is None:
+            key = (action.terminal_id, action.rule_id)
+            state = self._rule_state.setdefault(key, RulePaneState())
 
         try:
             used_method = self._send_to_pane(pane, action)
         except HerdrApiError as exc:
+            if (
+                action.manual_schedule_id is not None
+                and action.only_when_idle
+                and exc.code == "agent_blocked"
+            ):
+                if action.deferred_status != "blocked":
+                    action.deferred_status = "blocked"
+                    self._record_event(
+                        "waiting",
+                        rule_id=action.rule_id,
+                        pane_id=pane.pane_id,
+                        detail="pane became blocked; waiting until unblocked before sending scheduled input",
+                    )
+                return False
             self._record_event(
                 "error",
                 rule_id=action.rule_id,
                 pane_id=pane.pane_id,
                 detail=f"failed to send {action.send!r}: {exc}",
             )
-            state.cooldown_until = current + timedelta(seconds=action.cooldown_seconds)
-            return
+            if state is not None:
+                state.cooldown_until = current + timedelta(seconds=action.cooldown_seconds)
+            return True
 
-        state.last_fired_at = current
-        state.last_sent_text = action.send
-        state.cooldown_until = current + timedelta(seconds=action.cooldown_seconds)
+        if state is not None:
+            state.last_fired_at = current
+            state.last_sent_text = action.send
+            state.cooldown_until = current + timedelta(seconds=action.cooldown_seconds)
         self._record_event(
             "sent",
             rule_id=action.rule_id,
@@ -555,11 +603,16 @@ class AutocmdEngine:
             f"Autocmd sent ({action.rule_id})",
             f"Sent {action.send!r} to {pane.pane_id}",
         )
+        return True
 
     def _send_to_pane(self, pane: PaneSnapshot, action: ScheduledAction) -> str:
+        if not action.press_enter:
+            self.client.send_pane_input(pane.pane_id, action.send, press_enter=False)
+            return "pane.send_input (no enter)"
+
         mode = action.send_mode
         if mode == "pane_input":
-            self.client.send_pane_input(pane.pane_id, action.send)
+            self.client.send_pane_input(pane.pane_id, action.send, press_enter=True)
             return "pane.send_input"
 
         if mode == "agent_prompt":
@@ -574,9 +627,9 @@ class AutocmdEngine:
             except HerdrApiError as exc:
                 # Never fall back to raw pane input if the agent is blocked on an approval dialog.
                 if exc.code == "not_found" and not action.has_agent_filter:
-                    self.client.send_pane_input(pane.pane_id, action.send)
+                    self.client.send_pane_input(pane.pane_id, action.send, press_enter=True)
                     return "pane.send_input"
                 raise
 
-        self.client.send_pane_input(pane.pane_id, action.send)
+        self.client.send_pane_input(pane.pane_id, action.send, press_enter=True)
         return "pane.send_input"
