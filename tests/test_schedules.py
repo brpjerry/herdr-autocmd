@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 import herdr_autocmd
 from autocmd.config import parse_config_text
 from autocmd.daemon import (
+    ManualScheduleSyncer,
     is_watcher_running,
     resolve_paths,
     start_background_watcher,
@@ -31,6 +32,7 @@ from autocmd.schedules import (
     load_schedules,
     remove_schedule,
     remove_schedules,
+    schedule_matches_target,
 )
 from autocmd.time_parser import parse_flexible_schedule_time, parse_schedule_time
 from autocmd.tui import SchedulerController, format_pane_row, format_schedule_row
@@ -340,12 +342,14 @@ class ScheduleFeatureTests(unittest.TestCase):
         )
         engine.sync_manual_schedules([sched])
 
-        # At due time while pane is blocked, manual schedule must wait (not be discarded).
+        # At due time while pane is blocked, manual schedule must wait (not be discarded),
+        # and next_due_seconds() must return None so the daemon does not busy-poll at 10 Hz.
         clock.advance(minutes=5)
         engine.tick()
         self.assertEqual(client.sent, [])
         self.assertEqual(consumed, [])
         self.assertEqual(len(engine.pending_actions()), 1)
+        self.assertIsNone(engine.next_due_seconds())
 
         # Even if prompt_agent hits a transient agent_blocked race, keep waiting when only_when_idle=True.
         client.set_pane(
@@ -361,6 +365,7 @@ class ScheduleFeatureTests(unittest.TestCase):
         self.assertEqual(client.sent, [])
         self.assertEqual(consumed, [])
         self.assertEqual(len(engine.pending_actions()), 1)
+        self.assertIsNone(engine.next_due_seconds())
 
         # Once unblocked, fires cleanly.
         client.prompt_error = None
@@ -371,7 +376,8 @@ class ScheduleFeatureTests(unittest.TestCase):
         self.assertEqual(consumed, ["sched-blocked-wait"])
         self.assertEqual(engine.pending_actions(), [])
 
-        # --force + --no-enter sends raw text via pane.send_input without Enter even while blocked.
+        # --force with default send_mode="auto" on a blocked agent pane tries agent.prompt,
+        # records an error without falling back to raw pane_input, and consumes the schedule.
         client.set_pane(
             pane_id="w1:p2",
             terminal_id="term_b",
@@ -380,6 +386,28 @@ class ScheduleFeatureTests(unittest.TestCase):
             agent_status="blocked",
             revision=3,
         )
+        client.prompt_error = HerdrApiError("agent_blocked", "waiting for approval")
+        sched_force_auto = ManualSchedule(
+            id="sched-force-auto",
+            pane_id="w1:p2",
+            terminal_id="term_b",
+            send="forced prompt",
+            send_mode="auto",
+            due_at=clock(),
+            created_at=clock(),
+            only_when_idle=False,
+            press_enter=True,
+            reason="manual (in 1s)",
+        )
+        engine.sync_manual_schedules([sched_force_auto])
+        engine.tick()
+        self.assertEqual(len(client.sent), 1)  # Must not fall back to pane.send_input
+        self.assertEqual(consumed, ["sched-blocked-wait", "sched-force-auto"])
+        self.assertEqual(engine.pending_actions(), [])
+        self.assertEqual(engine.recent_events()[-1]["kind"], "error")
+        client.prompt_error = None
+
+        # --force + --no-enter sends raw text via pane.send_input without Enter even while blocked.
         sched_raw = ManualSchedule(
             id="sched-no-enter",
             pane_id="w1:p2",
@@ -397,7 +425,105 @@ class ScheduleFeatureTests(unittest.TestCase):
         self.assertEqual(
             client.sent[-1], ("pane.send_input:no_enter", "w1:p2", "draft text")
         )
-        self.assertEqual(consumed, ["sched-blocked-wait", "sched-no-enter"])
+        self.assertEqual(
+            consumed, ["sched-blocked-wait", "sched-force-auto", "sched-no-enter"]
+        )
+
+    # Bugs caught: 0, False positives: 0
+    def test_schedule_syncer_catches_concurrent_addition_during_schedule_removal(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sched_path = Path(tmp) / "schedules.json"
+            lock_path = Path(tmp) / "schedules.lock"
+            clock = FakeClock(datetime(2026, 12, 6, 10, 0, 0, tzinfo=LA_TZ))
+            client = FakeHerdrClient()
+            client.set_pane(
+                pane_id="w1:p1",
+                terminal_id="term_1",
+                text="ready",
+                agent="claude",
+                agent_status="idle",
+                revision=1,
+            )
+
+            syncer_holder: list[ManualScheduleSyncer] = []
+            engine = AutocmdEngine(
+                parse_config_text("rules = []\n"),
+                client,
+                now_fn=clock,
+                on_manual_schedule_done=lambda sid: syncer_holder[0].on_schedule_done(sid),
+            )
+            syncer = ManualScheduleSyncer(sched_path, lock_path, engine)
+            syncer_holder.append(syncer)
+
+            s1 = ManualSchedule(
+                id="sched-s1",
+                pane_id="w1:p1",
+                terminal_id="term_1",
+                send="first",
+                send_mode="auto",
+                due_at=clock() + timedelta(seconds=10),
+                created_at=clock(),
+                reason="manual",
+            )
+            add_schedule(sched_path, lock_path, s1)
+            syncer.load_initial()
+            self.assertEqual(len(engine.pending_actions()), 1)
+
+            # Simulate another CLI process writing s2 AFTER load_initial() but BEFORE s1 fires and removes itself.
+            s2 = ManualSchedule(
+                id="sched-s2",
+                pane_id="w1:p1",
+                terminal_id="term_1",
+                send="second",
+                send_mode="auto",
+                due_at=clock() + timedelta(seconds=20),
+                created_at=clock(),
+                reason="manual",
+            )
+            add_schedule(sched_path, lock_path, s2)
+
+            # Fire s1 -> on_schedule_done removes s1 and marks syncer dirty without masking s2.
+            clock.advance(seconds=10)
+            engine.tick()
+            self.assertEqual(client.sent, [("agent.prompt", "w1:p1", "first")])
+            self.assertTrue(syncer.dirty)
+
+            # Post-tick sync immediately discovers s2 even though schedules.json was just rewritten by on_schedule_done.
+            self.assertTrue(syncer.sync_if_changed())
+            pending_ids = [a.manual_schedule_id for a in engine.pending_actions()]
+            self.assertEqual(pending_ids, ["sched-s2"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_schedule_target_matching_respects_terminal_id_and_offline_fallbacks(
+        self,
+    ) -> None:
+        now = datetime(2026, 12, 6, 10, 0, 0, tzinfo=LA_TZ)
+        moved = ManualSchedule(
+            id="sched-moved",
+            pane_id="w1:p2",
+            terminal_id="term_orig",
+            send="hi",
+            send_mode="auto",
+            due_at=now + timedelta(minutes=5),
+            created_at=now,
+            target_label="reviewer",
+        )
+        # Same terminal_id after pane moved to w2:p9 -> matches.
+        self.assertTrue(
+            schedule_matches_target(moved, pane_id="w2:p9", terminal_id="term_orig")
+        )
+        # Different terminal_id even with same pane_id -> does NOT match.
+        self.assertFalse(
+            schedule_matches_target(moved, pane_id="w1:p2", terminal_id="term_other")
+        )
+        # Offline filter (terminal_id=None) falls back to target_label or pane_id.
+        self.assertTrue(
+            schedule_matches_target(
+                moved, pane_id="reviewer", terminal_id=None, target_label="reviewer"
+            )
+        )
 
     # Bugs caught: 0, False positives: 0
     def test_daemon_does_not_miss_concurrent_schedule_written_while_previous_fires(
@@ -638,7 +764,13 @@ class ScheduleFeatureTests(unittest.TestCase):
                     load_schedules(paths.schedules_path, paths.schedules_lock_path), []
                 )
 
-                # 7. open-scheduler calls plugin.pane.open with overlay placement and default pane env.
+                # 7. open-scheduler calls plugin.pane.open with overlay placement and default pane env,
+                # and rejects an unknown --pane target instead of passing raw typos to Herdr.
+                rc, _, err = _run_cli(["open-scheduler", "--target", "nonexistent"])
+                self.assertEqual(rc, 1)
+                self.assertIn("not found", err)
+                self.assertEqual(server.opened_plugin_panes, [])
+
                 rc, out, err = _run_cli(["open-scheduler", "--target", "reviewer"])
                 self.assertEqual(rc, 0, err)
                 self.assertEqual(len(server.opened_plugin_panes), 1)
@@ -727,6 +859,7 @@ class ScheduleFeatureTests(unittest.TestCase):
                     paths,
                     ENTRYPOINT,
                     default_pane_id="builder",
+                    exclude_pane_id="w1:p99",
                     client=client,
                     now_fn=clock,
                 )
@@ -735,6 +868,17 @@ class ScheduleFeatureTests(unittest.TestCase):
                 self.assertEqual(ctrl.selected_pane_idx, 1)
                 self.assertEqual(ctrl.panes[1].agent_name, "builder")
                 self.assertIn("@builder", format_pane_row(ctrl.panes[1], default_pane_id="w1:p2"))
+
+                # Overlay self-exclusion filters out the overlay's own pane.
+                ctrl_excl = SchedulerController(
+                    paths,
+                    ENTRYPOINT,
+                    exclude_pane_id="w1:p2",
+                    client=client,
+                    now_fn=clock,
+                )
+                ctrl_excl.refresh()
+                self.assertEqual([p.pane_id for p in ctrl_excl.panes], ["w1:p1"])
 
                 due, preview = ctrl.preview_time("20m")
                 self.assertEqual(due, clock() + timedelta(minutes=20))

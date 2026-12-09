@@ -62,4 +62,4 @@ id = "scheduler"
 title = "Autocmd Scheduler"
 description = "Interactive scheduler UI for targeting Herdr panes and managing pending manual schedules"
 placement = "overlay"
-command = ["python3", "herdr_autocmd.py", "ui"]
+command = ["python3", "herdr_autocmd.py", "ui", "--exclude-self"]

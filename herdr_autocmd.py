@@ -12,6 +12,7 @@ import sys
 
 from autocmd.config import ConfigError, VALID_SEND_MODES, ensure_config_file, load_config
 from autocmd.daemon import (
+    RuntimePaths,
     _read_json,
     is_watcher_running,
     resolve_paths,
@@ -29,12 +30,14 @@ from autocmd.herdr_client import (
 from autocmd.schedules import (
     ManualSchedule,
     add_schedule,
+    format_schedule_flags,
+    format_schedule_target,
     load_schedules,
     new_schedule_id,
     remove_schedules,
+    schedule_matches_target,
 )
 from autocmd.time_parser import format_local_datetime, parse_schedule_time
-from autocmd.tui import run_scheduler_ui
 
 ENTRYPOINT_PATH = Path(__file__).resolve()
 
@@ -118,15 +121,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     if pending:
         print(f"\nPending scheduled actions ({len(pending)}):")
         for item in pending:
-            target = item["pane_id"]
-            if item.get("target_label"):
-                target = f"{target} (@{item['target_label']})"
-            flags: list[str] = []
-            if item.get("press_enter") is False:
-                flags.append("no-enter")
-            if item.get("only_when_idle") is False:
-                flags.append("force")
-            flag_str = f" [{','.join(flags)}]" if flags else ""
+            target = format_schedule_target(item["pane_id"], item.get("target_label"))
+            flag_str = format_schedule_flags(
+                press_enter=item.get("press_enter", True) is not False,
+                only_when_idle=item.get("only_when_idle", True) is not False,
+                send_mode=str(item.get("send_mode", "auto")),
+            )
             print(
                 f"  {target}  rule={item['rule_id']}{flag_str}  send={item['send']!r}  at {item['due_at']}  ({item['reason']})"
             )
@@ -184,23 +184,6 @@ def _emit_error(message: str, *, as_json: bool) -> None:
         print(json.dumps({"error": message}), file=sys.stderr)
     else:
         print(f"Error: {message}", file=sys.stderr)
-
-
-def _format_schedule_target(sched: ManualSchedule) -> str:
-    if sched.target_label:
-        return f"{sched.pane_id} (@{sched.target_label})"
-    return sched.pane_id
-
-
-def _format_schedule_flags(sched: ManualSchedule) -> str:
-    flags: list[str] = []
-    if not sched.press_enter:
-        flags.append("no-enter")
-    if not sched.only_when_idle:
-        flags.append("force")
-    if sched.send_mode != "auto":
-        flags.append(sched.send_mode)
-    return f" [{','.join(flags)}]" if flags else ""
 
 
 def cmd_schedule(args: argparse.Namespace) -> int:
@@ -340,8 +323,12 @@ def cmd_schedule(args: argparse.Namespace) -> int:
         return 0
 
     due_str = format_local_datetime(sched.due_at)
-    target_str = _format_schedule_target(sched)
-    flag_str = _format_schedule_flags(sched)
+    target_str = format_schedule_target(sched.pane_id, sched.target_label)
+    flag_str = format_schedule_flags(
+        press_enter=sched.press_enter,
+        only_when_idle=sched.only_when_idle,
+        send_mode=sched.send_mode,
+    )
     print(f"Scheduled {sched.id}: send {sched.send!r} to {target_str}{flag_str} at {due_str}")
     if watcher_started:
         print(f"Started background autocmd watcher (pid {pid}).")
@@ -351,7 +338,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
 
 
 def _resolve_filter_target(
-    paths, raw_target: str
+    paths: RuntimePaths, raw_target: str
 ) -> tuple[str | None, str | None, str | None]:
     """Resolve a --pane/--target filter against live Herdr when reachable, else fall back to raw ID/label."""
     cleaned = raw_target.strip()
@@ -371,9 +358,12 @@ def cmd_schedules(args: argparse.Namespace) -> int:
         schedules = [
             s
             for s in schedules
-            if (terminal_id is not None and s.terminal_id == terminal_id)
-            or (pane_id is not None and s.pane_id == pane_id)
-            or (target_label is not None and s.target_label == target_label)
+            if schedule_matches_target(
+                s,
+                pane_id=pane_id,
+                terminal_id=terminal_id,
+                target_label=target_label,
+            )
         ]
 
     if args.json:
@@ -384,8 +374,14 @@ def cmd_schedules(args: argparse.Namespace) -> int:
         return 0
     print(f"Pending manual schedules ({len(schedules)}):")
     for s in schedules:
+        target_str = format_schedule_target(s.pane_id, s.target_label)
+        flag_str = format_schedule_flags(
+            press_enter=s.press_enter,
+            only_when_idle=s.only_when_idle,
+            send_mode=s.send_mode,
+        )
         print(
-            f"  {s.id}  pane={_format_schedule_target(s)}{_format_schedule_flags(s)}  at {format_local_datetime(s.due_at)}  send={s.send!r}  ({s.reason})"
+            f"  {s.id}  pane={target_str}{flag_str}  at {format_local_datetime(s.due_at)}  send={s.send!r}  ({s.reason})"
         )
     return 0
 
@@ -448,7 +444,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 
     for item in removed:
         print(
-            f"Cancelled {item.id} (pane={_format_schedule_target(item)}, send={item.send!r})"
+            f"Cancelled {item.id} (pane={format_schedule_target(item.pane_id, item.target_label)}, send={item.send!r})"
         )
     return 0
 
@@ -463,8 +459,12 @@ def cmd_open_scheduler(args: argparse.Namespace) -> int:
     if args.pane:
         try:
             default_pane = resolve_target_pane(client, args.pane).pane_id
-        except (HerdrConnectionError, LookupError):
-            default_pane = raw_default
+        except LookupError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        except HerdrConnectionError as exc:
+            print(f"Error: failed to open scheduler pane: {exc}", file=sys.stderr)
+            return 1
 
     env: dict[str, str] = {}
     if default_pane:
@@ -494,8 +494,16 @@ def cmd_open_scheduler(args: argparse.Namespace) -> int:
 
 
 def cmd_ui(args: argparse.Namespace) -> int:
+    # Import lazily so non-UI commands (including the background watcher) never depend on curses.
+    from autocmd.tui import run_scheduler_ui
+
     paths = resolve_paths()
-    return run_scheduler_ui(paths, ENTRYPOINT_PATH, default_pane_id=args.pane)
+    return run_scheduler_ui(
+        paths,
+        ENTRYPOINT_PATH,
+        default_pane_id=args.pane,
+        exclude_self=bool(args.exclude_self),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -654,6 +662,11 @@ def build_parser() -> argparse.ArgumentParser:
         dest="pane",
         default=None,
         help="Default pane ID to pre-select",
+    )
+    p_ui.add_argument(
+        "--exclude-self",
+        action="store_true",
+        help="Exclude the current $HERDR_PANE_ID from target selection (used inside overlay panes)",
     )
     p_ui.set_defaults(func=cmd_ui)
 

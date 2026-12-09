@@ -147,6 +147,47 @@ def add_schedule(
     return _with_lock(lock_path, _add)
 
 
+def format_schedule_target(pane_id: str, target_label: str | None = None) -> str:
+    """Format a schedule target pane ID with optional live agent label."""
+    if target_label:
+        return f"{pane_id} (@{target_label})"
+    return pane_id
+
+
+def format_schedule_flags(
+    *,
+    press_enter: bool = True,
+    only_when_idle: bool = True,
+    send_mode: str = "auto",
+) -> str:
+    """Format non-default delivery flags as a compact bracketed suffix."""
+    flags: list[str] = []
+    if not press_enter:
+        flags.append("no-enter")
+    if not only_when_idle:
+        flags.append("force")
+    if send_mode != "auto":
+        flags.append(send_mode)
+    return f" [{','.join(flags)}]" if flags else ""
+
+
+def schedule_matches_target(
+    sched: ManualSchedule,
+    *,
+    pane_id: str | None = None,
+    terminal_id: str | None = None,
+    target_label: str | None = None,
+) -> bool:
+    """Return True if a manual schedule matches the given pane/agent filter."""
+    if terminal_id is not None and sched.terminal_id is not None:
+        return sched.terminal_id == terminal_id
+    if pane_id is not None and sched.pane_id == pane_id:
+        return True
+    if target_label is not None and sched.target_label == target_label:
+        return True
+    return False
+
+
 def remove_schedules(
     path: Path,
     lock_path: Path,
@@ -160,15 +201,14 @@ def remove_schedules(
     def _matches(s: ManualSchedule) -> bool:
         if remove_all:
             return True
-        if schedule_id is not None and s.id == schedule_id:
-            return True
-        if terminal_id is not None and s.terminal_id is not None and s.terminal_id == terminal_id:
-            return True
-        if pane_id is not None and s.pane_id == pane_id:
-            return True
-        if target_label is not None and s.target_label == target_label:
-            return True
-        return False
+        if schedule_id is not None:
+            return s.id == schedule_id
+        return schedule_matches_target(
+            s,
+            pane_id=pane_id,
+            terminal_id=terminal_id,
+            target_label=target_label,
+        )
 
     def _remove() -> list[ManualSchedule]:
         schedules = _read_schedules_unlocked(path)

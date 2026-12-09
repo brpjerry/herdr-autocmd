@@ -175,7 +175,6 @@ class HerdrSocketClient:
                     title=str(title) if title else None,
                     cwd=str(cwd) if cwd else None,
                     focused=bool(item.get("focused", False)),
-                    agent_name=str(item["name"]) if item.get("name") else None,
                 )
             )
         return panes

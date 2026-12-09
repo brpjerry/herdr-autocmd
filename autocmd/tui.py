@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-import curses
+try:
+    import curses
+except ImportError:  # pragma: no cover - depends on Python build without _curses
+    curses = None  # type: ignore[assignment]
 from datetime import datetime
 import os
 from pathlib import Path
 import sys
-from typing import Callable
+from typing import Any, Callable
 
 from .config import VALID_SEND_MODES
 from .daemon import RuntimePaths, is_watcher_running, start_background_watcher
@@ -20,6 +23,8 @@ from .herdr_client import (
 from .schedules import (
     ManualSchedule,
     add_schedule,
+    format_schedule_flags,
+    format_schedule_target,
     load_schedules,
     new_schedule_id,
     remove_schedule,
@@ -59,15 +64,12 @@ def format_pane_row(
 
 def format_schedule_row(sched: ManualSchedule) -> str:
     """Format a pending manual schedule row for display."""
-    target = f"{sched.pane_id} (@{sched.target_label})" if sched.target_label else sched.pane_id
-    flags: list[str] = []
-    if not sched.press_enter:
-        flags.append("no-enter")
-    if not sched.only_when_idle:
-        flags.append("force")
-    if sched.send_mode != "auto":
-        flags.append(sched.send_mode)
-    flag_str = f" [{','.join(flags)}]" if flags else ""
+    target = format_schedule_target(sched.pane_id, sched.target_label)
+    flag_str = format_schedule_flags(
+        press_enter=sched.press_enter,
+        only_when_idle=sched.only_when_idle,
+        send_mode=sched.send_mode,
+    )
     preview = _single_line_preview(sched.send, max_len=36)
     return f"  {sched.id}  {target:<16}  {format_local_datetime(sched.due_at)}{flag_str}  {preview!r}"
 
@@ -81,12 +83,14 @@ class SchedulerController:
         entrypoint_path: Path,
         *,
         default_pane_id: str | None = None,
+        exclude_pane_id: str | None = None,
         client: HerdrSocketClient | None = None,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.paths = paths
         self.entrypoint_path = entrypoint_path
         self.default_pane_id = default_pane_id
+        self.exclude_pane_id = exclude_pane_id
         self.client = client or HerdrSocketClient(str(paths.socket_path))
         self._now_fn = now_fn or (lambda: datetime.now().astimezone())
         self.panes: list[PaneSnapshot] = []
@@ -117,7 +121,11 @@ class SchedulerController:
 
         self.connection_error = None
         try:
-            self.panes = list_enriched_panes(self.client)
+            all_panes = list_enriched_panes(self.client)
+            if self.exclude_pane_id:
+                self.panes = [p for p in all_panes if p.pane_id != self.exclude_pane_id]
+            else:
+                self.panes = all_panes
         except HerdrConnectionError as exc:
             self.panes = []
             self.connection_error = str(exc)
@@ -223,7 +231,7 @@ class SchedulerController:
         return removed
 
 
-def _safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -> None:
+def _safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
     max_y, max_x = win.getmaxyx()
     if y < 0 or y >= max_y or x >= max_x - 1:
         return
@@ -237,9 +245,10 @@ def _safe_addstr(win: curses.window, y: int, x: int, text: str, attr: int = 0) -
 
 
 def _run_new_schedule_form(
-    stdscr: curses.window, controller: SchedulerController, pane: PaneSnapshot
+    stdscr: Any, controller: SchedulerController, pane: PaneSnapshot
 ) -> str | None:
     """Interactive curses form to schedule text into `pane`. Returns status message or None."""
+    stdscr.timeout(-1)
     fields = ["when", "text", "send_mode", "press_enter", "wait_idle", "submit"]
     focus_idx = 0
     when_buf = "15m"
@@ -252,9 +261,7 @@ def _run_new_schedule_form(
     while True:
         stdscr.erase()
         max_y, max_x = stdscr.getmaxyx()
-        target_desc = (
-            f"{pane.pane_id} (@{pane.agent_name})" if pane.agent_name else pane.pane_id
-        )
+        target_desc = format_schedule_target(pane.pane_id, pane.agent_name)
         kind = pane.display_agent or pane.agent or "shell"
         _safe_addstr(
             stdscr,
@@ -308,7 +315,7 @@ def _run_new_schedule_form(
         error_msg = None
         if key == curses.KEY_RESIZE:
             continue
-        if key == "\x1b":  # Esc
+        if key in ("\x1b", "\x03"):  # Esc or Ctrl+C cancels form
             return None
         if key == "\x13":  # Ctrl+S -> submit immediately
             focus_idx = len(fields) - 1
@@ -392,12 +399,16 @@ def _run_new_schedule_form(
             return f"Scheduled {sched.id} for {sched.pane_id} at {format_local_datetime(sched.due_at)}{suffix}"
 
 
-def _curses_main(stdscr: curses.window, controller: SchedulerController) -> int:
+def _curses_main(stdscr: Any, controller: SchedulerController) -> int:
     try:
         curses.curs_set(0)
     except curses.error:
         pass
     stdscr.keypad(True)
+    # Use raw mode so Ctrl+S (\x13) reaches the form instead of tty XOFF flow control,
+    # and Ctrl+C (\x03) exits cleanly instead of dumping a KeyboardInterrupt traceback.
+    curses.raw()
+    stdscr.timeout(1000)
 
     controller.refresh()
     section = "panes"  # "panes" | "schedules"
@@ -525,6 +536,9 @@ def _curses_main(stdscr: curses.window, controller: SchedulerController) -> int:
         try:
             key = stdscr.get_wch()
         except curses.error:
+            # Periodic timeout refresh keeps live panes, watcher status, and pending schedules current.
+            if not confirm_cancel_all:
+                controller.refresh()
             continue
 
         if key == curses.KEY_RESIZE:
@@ -541,7 +555,7 @@ def _curses_main(stdscr: curses.window, controller: SchedulerController) -> int:
 
         status_msg = ""
 
-        if key in ("q", "Q", "\x1b"):
+        if key in ("q", "Q", "\x1b", "\x03"):
             return 0
         if key == "\t":
             section = "schedules" if section == "panes" else "panes"
@@ -559,6 +573,7 @@ def _curses_main(stdscr: curses.window, controller: SchedulerController) -> int:
             elif key in ("\n", "\r", curses.KEY_ENTER, "n", "N") and controller.panes:
                 pane = controller.panes[controller.selected_pane_idx]
                 msg = _run_new_schedule_form(stdscr, controller, pane)
+                stdscr.timeout(1000)
                 if msg:
                     status_msg = msg
         else:
@@ -576,6 +591,7 @@ def _curses_main(stdscr: curses.window, controller: SchedulerController) -> int:
             elif key in ("n", "N") and controller.panes:
                 pane = controller.panes[controller.selected_pane_idx]
                 msg = _run_new_schedule_form(stdscr, controller, pane)
+                stdscr.timeout(1000)
                 if msg:
                     status_msg = msg
 
@@ -631,20 +647,23 @@ def run_scheduler_ui(
     entrypoint_path: Path,
     *,
     default_pane_id: str | None = None,
+    exclude_self: bool = False,
 ) -> int:
-    """Launch the interactive scheduler UI (curses when interactive TTY, else line fallback)."""
+    """Launch the interactive scheduler UI (curses when available on a TTY, else line fallback)."""
+    own_pane_id = (os.environ.get("HERDR_PANE_ID") or "").strip() or None
+    exclude_pane_id = own_pane_id if exclude_self else None
     resolved_default = (
         default_pane_id
         or os.environ.get("HERDR_AUTOCMD_DEFAULT_PANE")
-        or os.environ.get("HERDR_PANE_ID")
-        or None
+        or (None if exclude_self else own_pane_id)
     )
     controller = SchedulerController(
         paths,
         entrypoint_path,
         default_pane_id=resolved_default,
+        exclude_pane_id=exclude_pane_id,
     )
-    if sys.stdin.isatty() and sys.stdout.isatty():
+    if curses is not None and sys.stdin.isatty() and sys.stdout.isatty():
         os.environ.setdefault("ESCDELAY", "25")
         try:
             return curses.wrapper(_curses_main, controller)

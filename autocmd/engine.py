@@ -266,7 +266,16 @@ class AutocmdEngine:
         if not self._pending:
             return None
         current = self.now()
-        soonest = min(a.due_at for a in self._pending.values())
+        # Exclude actions already past due and deferred on pane state (working/blocked)
+        # so the daemon falls back to normal poll_interval_seconds instead of busy-polling.
+        upcoming = [
+            a.due_at
+            for a in self._pending.values()
+            if a.due_at > current or a.deferred_status is None
+        ]
+        if not upcoming:
+            return None
+        soonest = min(upcoming)
         return max(0.0, (soonest - current).total_seconds())
 
     def _record_event(
@@ -393,6 +402,7 @@ class AutocmdEngine:
                 continue
 
             if action.only_when_idle and pane.agent_status == "working":
+                action.deferred_status = "working"
                 continue
 
             if pane.agent_status == "blocked":

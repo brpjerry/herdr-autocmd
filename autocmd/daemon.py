@@ -231,6 +231,42 @@ def _file_stat_key(path: Path) -> tuple[int, int, int] | None:
         return None
 
 
+class ManualScheduleSyncer:
+    """Tracks schedules.json changes without masking concurrent writes on removal."""
+
+    def __init__(self, schedules_path: Path, lock_path: Path, engine: AutocmdEngine) -> None:
+        self._schedules_path = schedules_path
+        self._lock_path = lock_path
+        self._engine = engine
+        self._last_stat: tuple[int, int, int] | None = None
+        self.dirty = False
+
+    def load_initial(self) -> None:
+        stat_before = _file_stat_key(self._schedules_path)
+        initial = load_schedules(self._schedules_path, self._lock_path)
+        self._last_stat = stat_before
+        self.dirty = False
+        if initial:
+            self._engine.sync_manual_schedules(initial)
+
+    def on_schedule_done(self, schedule_id: str) -> None:
+        remove_schedule(self._schedules_path, self._lock_path, schedule_id)
+        # Mark dirty so any schedule written concurrently is synced right after tick().
+        self.dirty = True
+
+    def sync_if_changed(self) -> bool:
+        current_stat = _file_stat_key(self._schedules_path)
+        if not self.dirty and current_stat == self._last_stat:
+            return False
+        # Capture stat before reading so a concurrent write right after load is never masked.
+        stat_before = current_stat
+        schedules = load_schedules(self._schedules_path, self._lock_path)
+        self._last_stat = stat_before
+        self.dirty = False
+        self._engine.sync_manual_schedules(schedules)
+        return True
+
+
 def start_background_watcher(
     paths: RuntimePaths, entrypoint_script: Path, *, timeout_seconds: float = 3.0
 ) -> tuple[bool, int | None, str]:
@@ -360,32 +396,15 @@ def run_daemon(
             rules=(),
         )
     rules_mtime = _file_mtime_ns(paths.rules_path)
-    schedules_stat: tuple[int, int, int] | None = None
-    schedules_dirty = False
+    syncer: ManualScheduleSyncer | None = None
 
     def _on_schedule_done(schedule_id: str) -> None:
-        nonlocal schedules_dirty
-        remove_schedule(paths.schedules_path, paths.schedules_lock_path, schedule_id)
-        # Mark dirty so any schedule written concurrently is synced right after tick().
-        schedules_dirty = True
-
-    def _sync_schedules_if_changed() -> None:
-        nonlocal schedules_stat, schedules_dirty
-        current_stat = _file_stat_key(paths.schedules_path)
-        if schedules_dirty or current_stat != schedules_stat:
-            # Capture stat before reading so a concurrent write right after load is never masked.
-            stat_before = current_stat
-            schedules = load_schedules(paths.schedules_path, paths.schedules_lock_path)
-            schedules_stat = stat_before
-            schedules_dirty = False
-            engine.sync_manual_schedules(schedules)
+        assert syncer is not None
+        syncer.on_schedule_done(schedule_id)
 
     engine = AutocmdEngine(config, client, on_manual_schedule_done=_on_schedule_done)
-    initial_stat = _file_stat_key(paths.schedules_path)
-    initial_schedules = load_schedules(paths.schedules_path, paths.schedules_lock_path)
-    schedules_stat = initial_stat
-    if initial_schedules:
-        engine.sync_manual_schedules(initial_schedules)
+    syncer = ManualScheduleSyncer(paths.schedules_path, paths.schedules_lock_path, engine)
+    syncer.load_initial()
 
     _atomic_write_json(
         paths.pid_path,
@@ -452,7 +471,7 @@ def run_daemon(
                     )
 
             # Sync manual one-shot schedules whenever schedules.json changes.
-            _sync_schedules_if_changed()
+            syncer.sync_if_changed()
 
             try:
                 engine.tick()
@@ -469,8 +488,8 @@ def run_daemon(
                 logger.exception("Unexpected error during autocmd tick")
 
             # Re-check schedules right after tick() so concurrent additions during firing aren't delayed.
-            if schedules_dirty:
-                _sync_schedules_if_changed()
+            if syncer.dirty:
+                syncer.sync_if_changed()
 
             _atomic_write_json(
                 paths.status_path,
