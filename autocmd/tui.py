@@ -7,6 +7,7 @@ try:
 except ImportError:  # pragma: no cover - depends on Python build without _curses
     curses = None  # type: ignore[assignment]
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import sys
@@ -642,6 +643,21 @@ def _run_fallback_line_ui(controller: SchedulerController) -> int:
     return 0
 
 
+def _plugin_context_focused_pane() -> str | None:
+    raw = os.environ.get("HERDR_PLUGIN_CONTEXT_JSON")
+    if not raw:
+        return None
+    try:
+        ctx = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(ctx, dict):
+        val = ctx.get("focused_pane_id")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def run_scheduler_ui(
     paths: RuntimePaths,
     entrypoint_path: Path,
@@ -655,6 +671,7 @@ def run_scheduler_ui(
     resolved_default = (
         default_pane_id
         or os.environ.get("HERDR_AUTOCMD_DEFAULT_PANE")
+        or _plugin_context_focused_pane()
         or (None if exclude_self else own_pane_id)
     )
     controller = SchedulerController(

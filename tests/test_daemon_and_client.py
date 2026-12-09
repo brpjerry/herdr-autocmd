@@ -104,12 +104,48 @@ class MockHerdrSocketServer:
                 }
             return {"id": req_id, "result": {"type": "agent_info", "agent": matched}}
         if method == "plugin.pane.open":
+            placement = params.get("placement") or "overlay"
+            if placement in ("overlay", "popup") and (
+                params.get("workspace_id") is not None
+                or params.get("target_pane_id") is not None
+                or params.get("direction") is not None
+            ):
+                return {
+                    "id": req_id,
+                    "error": {
+                        "code": "invalid_params",
+                        "message": "overlay and popup plugin panes target the active pane",
+                    },
+                }
+            if placement in ("split", "zoomed") and params.get("workspace_id") is not None:
+                return {
+                    "id": req_id,
+                    "error": {
+                        "code": "invalid_params",
+                        "message": "split and zoomed plugin panes target an existing pane; use target_pane_id",
+                    },
+                }
+            if placement == "tab" and (
+                params.get("target_pane_id") is not None
+                or params.get("direction") is not None
+            ):
+                return {
+                    "id": req_id,
+                    "error": {
+                        "code": "invalid_params",
+                        "message": "tab plugin panes support workspace_id but not target_pane_id or direction",
+                    },
+                }
             self.opened_plugin_panes.append(params)
             return {
                 "id": req_id,
                 "result": {
                     "type": "plugin_pane_opened",
-                    "pane": {"pane_id": "w1:p99", "terminal_id": "term_overlay"},
+                    "plugin_pane": {
+                        "plugin_id": params.get("plugin_id"),
+                        "entrypoint": params.get("entrypoint"),
+                        "pane": {"pane_id": "w1:p99", "terminal_id": "term_overlay"},
+                    },
                 },
             }
         if method == "pane.read":

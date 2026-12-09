@@ -764,8 +764,9 @@ class ScheduleFeatureTests(unittest.TestCase):
                     load_schedules(paths.schedules_path, paths.schedules_lock_path), []
                 )
 
-                # 7. open-scheduler calls plugin.pane.open with overlay placement and default pane env,
-                # and rejects an unknown --pane target instead of passing raw typos to Herdr.
+                # 7. open-scheduler rejects an unknown --pane target instead of passing raw typos to Herdr,
+                # and respects Herdr's placement rules (overlay omits workspace_id/target_pane_id,
+                # split/zoomed passes target_pane_id only, tab passes workspace_id only).
                 rc, _, err = _run_cli(["open-scheduler", "--target", "nonexistent"])
                 self.assertEqual(rc, 1)
                 self.assertIn("not found", err)
@@ -773,13 +774,31 @@ class ScheduleFeatureTests(unittest.TestCase):
 
                 rc, out, err = _run_cli(["open-scheduler", "--target", "reviewer"])
                 self.assertEqual(rc, 0, err)
+                self.assertIn("w1:p99", out)
                 self.assertEqual(len(server.opened_plugin_panes), 1)
                 opened = server.opened_plugin_panes[0]
                 self.assertEqual(opened["plugin_id"], "herdr-autocmd")
                 self.assertEqual(opened["entrypoint"], "scheduler")
                 self.assertEqual(opened["placement"], "overlay")
-                self.assertEqual(opened["target_pane_id"], "w1:p2")
+                self.assertNotIn("workspace_id", opened)
+                self.assertNotIn("target_pane_id", opened)
                 self.assertEqual(opened["env"]["HERDR_AUTOCMD_DEFAULT_PANE"], "w1:p2")
+
+                rc, out, err = _run_cli(
+                    ["open-scheduler", "--placement", "split", "--target", "reviewer"]
+                )
+                self.assertEqual(rc, 0, err)
+                opened_split = server.opened_plugin_panes[1]
+                self.assertEqual(opened_split["placement"], "split")
+                self.assertNotIn("workspace_id", opened_split)
+                self.assertEqual(opened_split["target_pane_id"], "w1:p2")
+
+                rc, out, err = _run_cli(["open-scheduler", "--placement", "tab"])
+                self.assertEqual(rc, 0, err)
+                opened_tab = server.opened_plugin_panes[2]
+                self.assertEqual(opened_tab["placement"], "tab")
+                self.assertEqual(opened_tab["workspace_id"], "w1")
+                self.assertNotIn("target_pane_id", opened_tab)
             finally:
                 stop_watcher(paths)
                 server.close()
