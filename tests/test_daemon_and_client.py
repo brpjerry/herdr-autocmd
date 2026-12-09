@@ -28,9 +28,11 @@ class MockHerdrSocketServer:
     def __init__(self, socket_path: Path) -> None:
         self.socket_path = socket_path
         self.panes: list[dict] = []
+        self.agents: list[dict] = []
         self.pane_text: dict[str, str] = {}
         self.prompts: list[tuple[str, str]] = []
         self.inputs: list[tuple[str, str, list[str]]] = []
+        self.opened_plugin_panes: list[dict] = []
         self.notifications: list[dict] = []
         self.next_error: dict | None = None
         self._stop = threading.Event()
@@ -83,6 +85,33 @@ class MockHerdrSocketServer:
             return {"id": req_id, "result": {"type": "pong", "protocol": 22, "version": "0.9.5"}}
         if method == "pane.list":
             return {"id": req_id, "result": {"type": "pane_list", "panes": self.panes}}
+        if method == "agent.list":
+            return {"id": req_id, "result": {"type": "agent_list", "agents": self.agents}}
+        if method == "agent.get":
+            target = params.get("target")
+            matched = next(
+                (
+                    a
+                    for a in self.agents
+                    if a.get("name") == target or a.get("pane_id") == target
+                ),
+                None,
+            )
+            if matched is None:
+                return {
+                    "id": req_id,
+                    "error": {"code": "not_found", "message": f"agent {target!r} not found"},
+                }
+            return {"id": req_id, "result": {"type": "agent_info", "agent": matched}}
+        if method == "plugin.pane.open":
+            self.opened_plugin_panes.append(params)
+            return {
+                "id": req_id,
+                "result": {
+                    "type": "plugin_pane_opened",
+                    "pane": {"pane_id": "w1:p99", "terminal_id": "term_overlay"},
+                },
+            }
         if method == "pane.read":
             pane_id = params["pane_id"]
             return {
@@ -151,7 +180,14 @@ class DaemonAndClientTests(unittest.TestCase):
                 self.assertEqual(server.prompts, [("w1:p1", "continue")])
 
                 client.send_pane_input("w1:p1", "echo hi")
-                self.assertEqual(server.inputs, [("w1:p1", "echo hi", ["enter"])])
+                client.send_pane_input("w1:p1", "partial", press_enter=False)
+                self.assertEqual(
+                    server.inputs,
+                    [
+                        ("w1:p1", "echo hi", ["enter"]),
+                        ("w1:p1", "partial", []),
+                    ],
+                )
 
                 server.next_error = {"code": "agent_blocked", "message": "blocked"}
                 with self.assertRaises(HerdrApiError) as ctx:

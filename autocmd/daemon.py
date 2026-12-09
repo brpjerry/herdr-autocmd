@@ -178,9 +178,14 @@ def _build_status_payload(
     pending = [
         {
             "rule_id": a.rule_id,
+            "manual_schedule_id": a.manual_schedule_id,
             "pane_id": a.pane_id,
             "terminal_id": a.terminal_id,
+            "target_label": a.target_label,
             "send": a.send,
+            "send_mode": a.send_mode,
+            "press_enter": a.press_enter,
+            "only_when_idle": a.only_when_idle,
             "due_at": format_local_datetime(a.due_at),
             "reason": a.reason,
         }
@@ -214,6 +219,14 @@ def _build_status_payload(
 def _file_mtime_ns(path: Path) -> int | None:
     try:
         return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _file_stat_key(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_ino, st.st_size)
     except OSError:
         return None
 
@@ -347,16 +360,30 @@ def run_daemon(
             rules=(),
         )
     rules_mtime = _file_mtime_ns(paths.rules_path)
-    schedules_mtime: int | None = None
+    schedules_stat: tuple[int, int, int] | None = None
+    schedules_dirty = False
 
     def _on_schedule_done(schedule_id: str) -> None:
-        nonlocal schedules_mtime
+        nonlocal schedules_dirty
         remove_schedule(paths.schedules_path, paths.schedules_lock_path, schedule_id)
-        schedules_mtime = _file_mtime_ns(paths.schedules_path)
+        # Mark dirty so any schedule written concurrently is synced right after tick().
+        schedules_dirty = True
+
+    def _sync_schedules_if_changed() -> None:
+        nonlocal schedules_stat, schedules_dirty
+        current_stat = _file_stat_key(paths.schedules_path)
+        if schedules_dirty or current_stat != schedules_stat:
+            # Capture stat before reading so a concurrent write right after load is never masked.
+            stat_before = current_stat
+            schedules = load_schedules(paths.schedules_path, paths.schedules_lock_path)
+            schedules_stat = stat_before
+            schedules_dirty = False
+            engine.sync_manual_schedules(schedules)
 
     engine = AutocmdEngine(config, client, on_manual_schedule_done=_on_schedule_done)
+    initial_stat = _file_stat_key(paths.schedules_path)
     initial_schedules = load_schedules(paths.schedules_path, paths.schedules_lock_path)
-    schedules_mtime = _file_mtime_ns(paths.schedules_path)
+    schedules_stat = initial_stat
     if initial_schedules:
         engine.sync_manual_schedules(initial_schedules)
 
@@ -425,12 +452,7 @@ def run_daemon(
                     )
 
             # Sync manual one-shot schedules whenever schedules.json changes.
-            current_sched_mtime = _file_mtime_ns(paths.schedules_path)
-            if current_sched_mtime != schedules_mtime:
-                schedules_mtime = current_sched_mtime
-                engine.sync_manual_schedules(
-                    load_schedules(paths.schedules_path, paths.schedules_lock_path)
-                )
+            _sync_schedules_if_changed()
 
             try:
                 engine.tick()
@@ -445,6 +467,10 @@ def run_daemon(
                     break
             except Exception:
                 logger.exception("Unexpected error during autocmd tick")
+
+            # Re-check schedules right after tick() so concurrent additions during firing aren't delayed.
+            if schedules_dirty:
+                _sync_schedules_if_changed()
 
             _atomic_write_json(
                 paths.status_path,

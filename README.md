@@ -1,10 +1,11 @@
 # herdr-autocmd
 
-A simple, dependency-free [Herdr](https://herdr.dev) plugin that watches all panes on your local machine for matching text and automatically sends follow-up input in the same pane — primarily built to send `"continue"` once a 5-hour AI coding agent usage limit resets.
+A simple, dependency-free [Herdr](https://herdr.dev) plugin that watches all panes on your local machine for matching text and automatically sends follow-up input in the same pane — primarily built to send `"continue"` once a 5-hour AI coding agent usage limit resets — and lets humans or AI agents manually schedule one-shot text input to any Herdr pane via CLI or an interactive Herdr overlay UI.
 
 ## Features
 
 - **Automatic across all local panes & sessions**: Runs via Herdr's `[[startup]]` hook for every local Herdr server on the machine, automatically watching all workspaces, tabs, and newly opened or moved panes.
+- **Manual scheduling for humans & agents**: Schedule arbitrary one-shot text into any pane (by pane ID or live agent name) at an explicit time or relative delay, via CLI (`--json`, `--stdin`, `--no-enter`, `--force`, bulk `cancel`) or the built-in interactive Herdr overlay UI.
 - **Built-in starter rules**: Preconfigured for **Claude Code**, **Codex CLI**, and **Gemini CLI / Antigravity** 5-hour/quota limits.
 - **Flexible timing**:
   - `parse_reset`: Parses reset timestamps and durations (e.g., `resets 5pm (America/Los_Angeles)`, `try again at 4:12 PM`, `Resets in 2h15m30s`, `resets Dec 7, 3pm (UTC)`) and waits until reset + a safety buffer.
@@ -12,7 +13,8 @@ A simple, dependency-free [Herdr](https://herdr.dev) plugin that watches all pan
   - `immediate`: Fires immediately on match.
 - **Safe by default**:
   - Uses `agent.prompt` for detected AI agents (honoring bracketed paste and never typing into `blocked` approval dialogs) and `pane.send_input` for raw shell panes.
-  - Cancels a pending schedule automatically if you manually resume the pane (`working`) before the reset time.
+  - Cancels a pending rule schedule automatically if you manually resume the pane (`working`) before the reset time.
+  - Manual schedules survive activity and wait cleanly until the pane is no longer `working` or `blocked` (unless `--force` is passed).
   - Tracks panes by `terminal_id`, so scheduled actions follow panes moved across tabs or workspaces.
   - Deduplicates stale scrollback lines so old limit banners don't re-trigger in a loop.
   - Exits cleanly as soon as its Herdr server stops or performs live handoff.
@@ -95,6 +97,67 @@ send_mode = "auto"
 | `send` | *(required)* | Text to submit (followed by Enter). Use `""` with `send_mode = "pane_input"` to press Enter only. |
 | `send_mode` | `"auto"` | `"auto"` (`agent.prompt` for agents, `pane.send_input` for raw panes), `"agent_prompt"`, or `"pane_input"`. |
 
+## Manual Scheduling (Humans & Agents)
+
+You (or coding agents running inside Herdr) can schedule one-shot text input to any live pane or named agent. Manual schedules are persisted per Herdr session, hot-loaded by the watcher, auto-start the watcher if it is stopped, follow moved panes via `terminal_id`, survive pane activity, and wait if the pane is `working` or `blocked` until it is ready (unless `--force` is passed).
+
+### Interactive Overlay UI (inside Herdr)
+
+Open the interactive scheduler overlay from Herdr's action menu (`Schedule pane input`), CLI, or a custom keybinding:
+
+```bash
+# Open the interactive scheduler overlay inside Herdr
+herdr plugin action invoke herdr-autocmd.scheduler
+
+# Or open the plugin pane directly (supports overlay, split, tab, zoomed)
+herdr plugin pane open --plugin herdr-autocmd --entrypoint scheduler --placement overlay --focus
+
+# Or run the TUI directly in the current terminal
+python3 herdr_autocmd.py ui
+```
+
+Optional Herdr keybinding in `~/.config/herdr/config.toml`:
+
+```toml
+[[keys.command]]
+key = "prefix+S"
+type = "plugin_action"
+command = "herdr-autocmd.scheduler"
+description = "Open Autocmd scheduler overlay"
+```
+
+### CLI Examples
+
+```bash
+# Schedule to the current pane ($HERDR_PANE_ID)
+python3 herdr_autocmd.py schedule --at "3:52am" "Check if the build finished"
+python3 herdr_autocmd.py schedule --at "tomorrow 9am" "Run the morning sync"
+python3 herdr_autocmd.py schedule --in "20m" "continue"
+
+# Target another pane by pane ID or live Herdr agent name
+python3 herdr_autocmd.py schedule --in "15m" --pane w1:p2 "Check test results"
+python3 herdr_autocmd.py schedule --in "10m" --target reviewer "Review the latest commit"
+python3 herdr_autocmd.py schedule --in "10m" --agent reviewer --json "Review the latest commit"
+
+# Pipe multiline text via stdin (strips one trailing newline unless --no-enter is set)
+printf 'Line 1\nLine 2\n' | python3 herdr_autocmd.py schedule --in "5m" --pane w1:p2 --stdin
+
+# Type literal text without pressing Enter (uses pane.send_input)
+python3 herdr_autocmd.py schedule --in "30s" --pane w1:p3 --no-enter "git status"
+
+# Send immediately at due time even if the pane is busy/blocked (combine with --send-mode pane_input for raw input)
+python3 herdr_autocmd.py schedule --in "1m" --pane w1:p2 --force --send-mode pane_input "y"
+
+# List pending schedules (optionally filtered by pane ID or agent name)
+python3 herdr_autocmd.py schedules
+python3 herdr_autocmd.py schedules --pane reviewer --json
+
+# Cancel by schedule ID, by pane/agent target, or all pending schedules
+python3 herdr_autocmd.py cancel sched-a1b2c3d4
+python3 herdr_autocmd.py cancel --pane reviewer --json
+python3 herdr_autocmd.py cancel --all
+```
+
 ## Useful Commands
 
 ```bash
@@ -106,11 +169,8 @@ herdr plugin action invoke herdr-autocmd.start
 herdr plugin action invoke herdr-autocmd.stop
 herdr plugin action invoke herdr-autocmd.restart
 
-# Schedule an arbitrary one-shot message to the current pane (or --pane <id>)
-python3 herdr_autocmd.py schedule --at "3:52am" "Check if the build finished"
-python3 herdr_autocmd.py schedule --in "20m" --pane w1:p2 "continue"
-python3 herdr_autocmd.py schedules
-python3 herdr_autocmd.py cancel sched-a1b2c3d4
+# List pending manual schedules via plugin action
+herdr plugin action invoke herdr-autocmd.schedules
 
 # Test a sample message locally against your rules
 python3 herdr_autocmd.py test-match --agent claude "You've hit your limit · resets 5pm (America/Los_Angeles)"

@@ -76,6 +76,11 @@ _RELATIVE_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FULL_DURATION_RE = re.compile(
+    r"^\s*((?:\d+\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?![A-Za-z])[\s,]*(?:and\s+)?)+)\s*$",
+    re.IGNORECASE,
+)
+
 _MONTH_NAMES_PATTERN = "|".join(
     sorted(MONTH_MAP.keys(), key=len, reverse=True)
 )
@@ -103,6 +108,40 @@ _CLOCK_TIME_RE = re.compile(
     r"(?:\s*(?P<ampm>am|pm)\b)?"
     + _TZ_TAIL_PATTERN,
     re.IGNORECASE,
+)
+
+_SCHEDULE_DAY_CLOCK_RE = re.compile(
+    r"^(?P<day_kw>today|tomorrow)(?:\s+at)?\s+"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2})(?::(?P<second>\d{2}))?)?"
+    r"(?:\s*(?P<ampm>am|pm)\b)?"
+    + _TZ_TAIL_PATTERN
+    + r"$",
+    re.IGNORECASE,
+)
+
+_SCHEDULE_CLOCK_RE = re.compile(
+    r"^(?:at\s+)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2})(?::(?P<second>\d{2}))?)?"
+    r"(?:\s*(?P<ampm>am|pm)\b)?"
+    + _TZ_TAIL_PATTERN
+    + r"$",
+    re.IGNORECASE,
+)
+
+_SCHEDULE_DATE_TIME_RE = re.compile(
+    rf"^(?:on\s+|at\s+)?"
+    rf"(?P<month>{_MONTH_NAMES_PATTERN})\.?\s+(?P<day>\d{{1,2}})(?:st|nd|rd|th)?"
+    rf"(?:,?\s+(?P<year>\d{{4}}))?"
+    rf"(?:,?\s+(?:at\s+)?|\s+at\s+)"
+    rf"(?P<hour>\d{{1,2}})(?::(?P<minute>\d{{2}})(?::(?P<second>\d{{2}}))?)?"
+    rf"(?:\s*(?P<ampm>am|pm)\b)?"
+    + _TZ_TAIL_PATTERN
+    + r"$",
+    re.IGNORECASE,
+)
+
+_SCHEDULE_ISO_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)$"
 )
 
 
@@ -324,6 +363,129 @@ def parse_reset_time(text: str, now: datetime | None = None) -> ParsedReset | No
     return None
 
 
+def _parse_schedule_at(at: str, current: datetime) -> ParsedReset:
+    """Parse an explicit --at schedule time without rate-limit past-time grace clamping."""
+    cleaned = at.strip()
+    if not cleaned:
+        raise ValueError("time cannot be empty")
+
+    local_tz = current.tzinfo or datetime.now().astimezone().tzinfo
+    assert local_tz is not None
+
+    # 1. Explicit ISO datetime (e.g. 2026-12-09T09:00 or 2026-12-09 09:00)
+    iso_match = _SCHEDULE_ISO_RE.fullmatch(cleaned)
+    if iso_match:
+        raw = iso_match.group(1)
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        try:
+            dt = datetime.fromisoformat(normalized)
+        except ValueError as exc:
+            raise ValueError(f"could not parse time {at!r}: {exc}") from exc
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=local_tz)
+        else:
+            dt = dt.astimezone(local_tz)
+        if dt <= current:
+            raise ValueError(f"scheduled time {at!r} is in the past")
+        return ParsedReset(target_time=dt, kind="datetime", raw_match=f"at {raw}")
+
+    # 2. "today <clock>" / "tomorrow <clock>"
+    day_match = _SCHEDULE_DAY_CLOCK_RE.fullmatch(cleaned)
+    if day_match:
+        clock = _parse_clock_components(
+            day_match.group("hour"),
+            day_match.group("minute"),
+            day_match.group("second"),
+            day_match.group("ampm"),
+        )
+        if clock is not None:
+            tz = _resolve_timezone(
+                day_match.group("iana"), day_match.group("abbrev"), local_tz
+            )
+            now_in_tz = current.astimezone(tz)
+            day_offset = 1 if day_match.group("day_kw").lower() == "tomorrow" else 0
+            target_date = now_in_tz.date() + timedelta(days=day_offset)
+            candidate = datetime.combine(target_date, clock, tzinfo=tz)
+            target = candidate.astimezone(local_tz)
+            if target <= current:
+                raise ValueError(f"scheduled time {at!r} is in the past")
+            return ParsedReset(
+                target_time=target, kind="datetime", raw_match=f"at {cleaned}"
+            )
+
+    # 3. Explicit month/day + time (e.g. "Dec 9, 3:52 PM", "Dec 9 2026 15:52")
+    date_match = _SCHEDULE_DATE_TIME_RE.fullmatch(cleaned)
+    if date_match:
+        clock = _parse_clock_components(
+            date_match.group("hour"),
+            date_match.group("minute"),
+            date_match.group("second"),
+            date_match.group("ampm"),
+        )
+        if clock is not None:
+            month = MONTH_MAP[date_match.group("month").lower()]
+            day = int(date_match.group("day"))
+            tz = _resolve_timezone(
+                date_match.group("iana"), date_match.group("abbrev"), local_tz
+            )
+            now_in_tz = current.astimezone(tz)
+            explicit_year = date_match.group("year")
+            year = int(explicit_year) if explicit_year else now_in_tz.year
+            try:
+                candidate = datetime(
+                    year, month, day, clock.hour, clock.minute, clock.second, tzinfo=tz
+                )
+            except ValueError as exc:
+                raise ValueError(f"invalid date in {at!r}: {exc}") from exc
+            if not explicit_year and candidate.date() < now_in_tz.date():
+                try:
+                    candidate = datetime(
+                        year + 1,
+                        month,
+                        day,
+                        clock.hour,
+                        clock.minute,
+                        clock.second,
+                        tzinfo=tz,
+                    )
+                except ValueError as exc:
+                    raise ValueError(f"invalid date in {at!r}: {exc}") from exc
+            target = candidate.astimezone(local_tz)
+            if target <= current:
+                raise ValueError(f"scheduled time {at!r} is in the past")
+            return ParsedReset(
+                target_time=target, kind="datetime", raw_match=f"at {cleaned}"
+            )
+
+    # 4. Bare clock time (e.g. "3:52am", "15:52", "5pm (America/Los_Angeles)")
+    clock_match = _SCHEDULE_CLOCK_RE.fullmatch(cleaned)
+    if clock_match:
+        clock = _parse_clock_components(
+            clock_match.group("hour"),
+            clock_match.group("minute"),
+            clock_match.group("second"),
+            clock_match.group("ampm"),
+        )
+        if clock is not None:
+            tz = _resolve_timezone(
+                clock_match.group("iana"), clock_match.group("abbrev"), local_tz
+            )
+            now_in_tz = current.astimezone(tz)
+            today = now_in_tz.date()
+            candidate = datetime.combine(today, clock, tzinfo=tz)
+            if candidate <= now_in_tz:
+                candidate = datetime.combine(
+                    today + timedelta(days=1), clock, tzinfo=tz
+                )
+            target = candidate.astimezone(local_tz)
+            raw_label = cleaned if cleaned.lower().startswith("at ") else f"at {cleaned}"
+            return ParsedReset(target_time=target, kind="clock", raw_match=raw_label)
+
+    raise ValueError(
+        f"could not parse time {at!r} (examples: '3:52am', '15:52', 'tomorrow 9am', 'Dec 6, 3:52 PM')"
+    )
+
+
 def parse_schedule_time(
     *,
     at: str | None = None,
@@ -351,6 +513,10 @@ def parse_schedule_time(
                 kind="relative",
                 raw_match=f"in {seconds}s",
             )
+        if not _FULL_DURATION_RE.fullmatch(cleaned):
+            raise ValueError(
+                f"could not parse duration {delay!r} (examples: '15m', '2h10m', '90s')"
+            )
         parsed = _parse_relative_duration(f"in {cleaned}", current)
         if parsed is None:
             raise ValueError(
@@ -359,13 +525,21 @@ def parse_schedule_time(
         return parsed
 
     assert at is not None
-    cleaned = at.strip()
+    return _parse_schedule_at(at, current)
+
+
+def parse_flexible_schedule_time(
+    spec: str, *, now: datetime | None = None
+) -> ParsedReset:
+    """Parse either a relative duration ('15m', 'in 2h') or an explicit time ('3:52am', 'tomorrow 9am')."""
+    cleaned = spec.strip()
     if not cleaned:
-        raise ValueError("time cannot be empty")
-    for candidate in (cleaned, f"at {cleaned}"):
-        parsed = parse_reset_time(candidate, now=current)
-        if parsed is not None:
-            return parsed
-    raise ValueError(
-        f"could not parse time {at!r} (examples: '3:52am', '15:52', 'Dec 6, 3:52 PM')"
-    )
+        raise ValueError("schedule time cannot be empty")
+    lower = cleaned.lower()
+    if lower.startswith("in "):
+        return parse_schedule_time(delay=cleaned[3:], now=now)
+    if lower.startswith("at "):
+        return parse_schedule_time(at=cleaned[3:], now=now)
+    if cleaned.isdigit() or _FULL_DURATION_RE.fullmatch(cleaned):
+        return parse_schedule_time(delay=cleaned, now=now)
+    return parse_schedule_time(at=cleaned, now=now)
