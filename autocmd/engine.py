@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass
+from collections import Counter, deque
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import logging
 from typing import Any, Callable
@@ -78,7 +78,8 @@ class RulePaneState:
     last_matched_snippet: str = ""
     last_match_count: int = 0
     last_sent_count_before_match: int = 0
-    last_sent_count_after_match: int = 0
+    # Lines below the last handled match that already contained our text, such as a hint.
+    sent_lines_below_match: Counter[str] = field(default_factory=Counter)
     cooldown_until: datetime | None = None
     last_sent_text: str | None = None
     last_fired_at: datetime | None = None
@@ -138,6 +139,14 @@ def find_rule_match(rule: Rule, text: str) -> MatchResult | None:
         match_end=line_end,
         match_count=count,
     )
+
+
+def _lines_with(sent: str, text: str) -> Counter[str]:
+    """Count the lines of text that contain what was sent (its first line, if it has several)."""
+    first_line = sent.strip().partition("\n")[0]
+    if not first_line:
+        return Counter()
+    return Counter(line.strip() for line in text.splitlines() if first_line in line)
 
 
 def compute_due_time(
@@ -599,7 +608,7 @@ class AutocmdEngine:
                 state.handled_current_match = False
                 state.last_match_count = 0
                 state.last_sent_count_before_match = 0
-                state.last_sent_count_after_match = 0
+                state.sent_lines_below_match = Counter()
                 continue
 
             is_new = self._is_new_match(rule, state, match, text)
@@ -633,9 +642,7 @@ class AutocmdEngine:
             state.last_matched_snippet = match.snippet
             state.last_match_count = match.match_count
             state.last_sent_count_before_match = sent_count_before
-            state.last_sent_count_after_match = (
-                text[match.match_end :].count(rule.send) if rule.send else 0
-            )
+            state.sent_lines_below_match = _lines_with(rule.send, text[match.match_end :])
             state.answered_last_match = False
 
             if state.last_fired_at is not None and current > state.last_fired_at + timedelta(
@@ -665,7 +672,7 @@ class AutocmdEngine:
                     earliest = state.last_fired_at + timedelta(seconds=wait)
                     if due_at < earliest:
                         due_at = earliest
-                        reason = f"waiting {int(wait)}s after the last try"
+                        reason = f"waiting {wait:g}s after the last try"
                 of_max = f" of {rule.max_tries}" if rule.max_tries else ""
                 reason = f"{reason}; try {state.tries + 1}{of_max}"
 
@@ -742,8 +749,8 @@ class AutocmdEngine:
             # text did not appear below the match either, the match came after our send. A send
             # that is never shown looks the same, so this needs a limit on the tries.
             if rule.max_tries and state.answered_last_match and sent_count_before:
-                sent_count_after = text[match.match_end :].count(state.last_sent_text)
-                return sent_count_after <= state.last_sent_count_after_match
+                below = _lines_with(state.last_sent_text, text[match.match_end :])
+                return not below - state.sent_lines_below_match
 
         return False
 

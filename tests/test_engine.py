@@ -828,6 +828,43 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(len(run(hours=6)), len(sent_at))
 
     # Bugs caught: 0, False positives: 0
+    def test_sent_text_that_replaces_a_hint_still_counts_as_the_answer(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "agy-404"
+            substring = "NOT_FOUND"
+            timing = "delay"
+            delay_seconds = 30
+            send = "continue"
+            """
+        )
+        clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        above = "> continue\nNOT_FOUND\n"
+        client.set_pane(
+            pane_id="w1:p1", terminal_id="t1", text=above + "/upgrade to continue now", agent="agy"
+        )
+        engine.tick()
+        clock.advance(seconds=30)
+        engine.tick()
+        self.assertEqual(len(client.sent), 1)
+
+        client.set_pane(
+            pane_id="w1:p1",
+            terminal_id="t1",
+            text=above + "> continue\nDone.",
+            agent="agy",
+            revision=2,
+        )
+        for _ in range(3):
+            clock.advance(minutes=1)
+            engine.tick()
+        self.assertEqual(engine.pending_actions(), [])
+        self.assertEqual(len(client.sent), 1)
+
+    # Bugs caught: 0, False positives: 0
     def test_a_send_that_never_shows_up_does_not_repeat_an_unlimited_rule(self) -> None:
         cfg = parse_config_text(
             """
