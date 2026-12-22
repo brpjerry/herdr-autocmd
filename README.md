@@ -6,7 +6,7 @@ A simple, dependency-free [Herdr](https://herdr.dev) plugin that watches all pan
 
 - **Automatic across all local panes & sessions**: Runs via Herdr's `[[startup]]` hook for every local Herdr server on the machine, automatically watching all workspaces, tabs, and newly opened or moved panes.
 - **Manual scheduling for humans & agents**: Schedule arbitrary one-shot text into any pane (by pane ID or live agent name) at an explicit time or relative delay, via CLI (`--json`, `--stdin`, `--no-enter`, `--force`, bulk `cancel`) or the built-in interactive Herdr overlay UI.
-- **Built-in starter rules**: Preconfigured for **Claude Code**, **Codex CLI**, and **Gemini CLI / Antigravity** 5-hour/quota limits, plus transient Antigravity `404` retry recovery. (Existing `rules.toml` files are preserved on plugin updates; copy new starter rules from `default_rules.toml` if desired.)
+- **Built-in starter rules**: Preconfigured for **Claude Code**, **Codex CLI**, and **Gemini CLI / Antigravity** 5-hour/quota limits, plus transient Antigravity `404` retry recovery that gives up if the error keeps coming back. (Existing `rules.toml` files are preserved on plugin updates; copy new starter rules from `default_rules.toml` if desired.)
 - **Flexible timing**:
   - `parse_reset`: Parses reset timestamps and durations (e.g., `resets 5pm (America/Los_Angeles)`, `try again at 4:12 PM`, `Resets in 2h15m30s`, `resets Dec 7, 3pm (UTC)`) and waits until reset + a safety buffer.
   - `delay`: Waits a fixed number of seconds after a match.
@@ -92,11 +92,19 @@ send_mode = "auto"
 | `buffer_seconds` | `60` | Extra seconds added after a parsed reset time. |
 | `fallback_delay_seconds` | *(none)* | Optional fallback delay if `parse_reset` cannot parse a time; omit to skip unparseable matches. |
 | `max_wait_seconds` | `86400` | Maximum allowed wait for a parsed reset time. |
-| `cooldown_seconds` | `60` | Minimum seconds before the same rule can re-trigger on the same pane. |
+| `cooldown_seconds` | `60` | Minimum seconds between two sends of the same rule to the same pane. A new message that appears during this time is picked up when it ends. |
+| `max_tries` | `7` | Give up after this many sends that did not help (see [Repeated errors](#repeated-errors)). `0` means no limit, which is the default for `timing = "immediate"`. |
+| `retry_waits_seconds` | `[60, 120, 300, 600, 1800, 3600]` | Minimum wait after the first send, the second send and so on before the rule tries again. The last value repeats if `max_tries` allows more. Default for `timing = "immediate"`: `[]` (no extra wait). |
 | `only_when_idle` | `true` | Avoid matching or firing while an agent is `working` or `blocked`. |
 | `cancel_on_activity` | `true` | Cancel a pending scheduled send if the pane becomes `working` first. |
 | `send` | *(required)* | Text to submit (followed by Enter). Use `""` with `send_mode = "pane_input"` to press Enter only. |
 | `send_mode` | `"auto"` | `"auto"` (`agent.prompt` for agents, `pane.send_input` for raw panes), `"agent_prompt"`, or `"pane_input"`. |
+
+### Repeated errors
+
+Some errors come straight back after "continue". For rules with `timing = "delay"` or `"parse_reset"`, the watcher waits longer before each further try: 1, 2, 5, 10, 30 and 60 minutes. After 7 tries, about 1 hour and 50 minutes in total, it gives up and shows a notification. A later reset time in the message itself still applies.
+
+The tries start over when the message stays away for 5 minutes after the cooldown that follows a send, so separate limits or errors during a long run do not add up. Rules in an existing `rules.toml` use these defaults too, unless they set `max_tries` or `retry_waits_seconds`.
 
 ## Manual Scheduling (Humans & Agents)
 

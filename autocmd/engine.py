@@ -23,6 +23,10 @@ logger = logging.getLogger("herdr_autocmd")
 # How long typed text gets to show up in a pane before an unanswered send is judged.
 UNANSWERED_SEND_RECHECK_SECONDS = 2.0
 
+# A message that comes back later than this after a send (plus the rule's cooldown) is a new
+# problem: the send worked, so the rule's tries start over.
+RETRY_WINDOW_SECONDS = 300.0
+
 
 @dataclass(frozen=True)
 class MatchResult:
@@ -77,6 +81,12 @@ class RulePaneState:
     cooldown_until: datetime | None = None
     last_sent_text: str | None = None
     last_fired_at: datetime | None = None
+    tries: int = 0
+    # True once our text was sent for the last handled match.
+    answered_last_match: bool = False
+    # The match a cooldown is holding back, and when it was first seen.
+    held_snippet: str = ""
+    held_since: datetime | None = None
 
 
 def find_rule_match(rule: Rule, text: str) -> MatchResult | None:
@@ -183,6 +193,8 @@ class AutocmdEngine:
         self._now_fn = now_fn or (lambda: datetime.now().astimezone())
         self._on_manual_schedule_done = on_manual_schedule_done
         self._last_pane_signature: dict[str, tuple[int, str, str | None]] = {}
+        # Panes with a new match that a cooldown held back, by terminal_id.
+        self._recheck_at: dict[str, datetime] = {}
         self._pending: dict[tuple[str, str], ScheduledAction] = {}
         self._manual_schedules: dict[str, ManualSchedule] = {}
         self._rule_state: dict[tuple[str, str], RulePaneState] = {}
@@ -330,7 +342,8 @@ class AutocmdEngine:
         # 2. Check activity cancellation and fire any due scheduled actions.
         self._process_pending(panes_by_term, current)
 
-        # 3. Scan panes whose revision/status/agent changed since last tick.
+        # 3. Scan panes whose revision/status/agent changed since last tick, and panes where
+        # a cooldown that held back a match has ended.
         enabled_rules = [r for r in self.config.rules if r.enabled]
         if not enabled_rules:
             return
@@ -339,8 +352,11 @@ class AutocmdEngine:
             if self._awaits_confirmation(pane.terminal_id):
                 continue
             sig = (pane.revision, pane.agent_status, pane.agent)
-            if self._last_pane_signature.get(pane.terminal_id) == sig:
+            recheck_at = self._recheck_at.get(pane.terminal_id)
+            recheck_due = recheck_at is not None and current >= recheck_at
+            if self._last_pane_signature.get(pane.terminal_id) == sig and not recheck_due:
                 continue
+            self._recheck_at.pop(pane.terminal_id, None)
             self._last_pane_signature[pane.terminal_id] = sig
             try:
                 self._scan_pane(pane, enabled_rules, current)
@@ -358,6 +374,10 @@ class AutocmdEngine:
         for term_id in list(self._last_pane_signature.keys()):
             if term_id not in live_terms:
                 self._last_pane_signature.pop(term_id, None)
+
+        for term_id in list(self._recheck_at.keys()):
+            if term_id not in live_terms:
+                self._recheck_at.pop(term_id, None)
 
         for key in list(self._rule_state.keys()):
             if key[0] not in live_terms:
@@ -554,7 +574,9 @@ class AutocmdEngine:
             if key in self._pending:
                 continue
 
+            state = self._rule_state.setdefault(key, RulePaneState())
             if rule.only_when_idle and pane.agent_status in ("working", "blocked"):
+                state.held_since = None
                 continue
 
             cache_key = (rule.source, rule.lines)
@@ -570,15 +592,31 @@ class AutocmdEngine:
 
             text = read_cache[cache_key]
             match = find_rule_match(rule, text)
-            state = self._rule_state.setdefault(key, RulePaneState())
 
             if match is None:
+                state.held_since = None
                 state.handled_current_match = False
                 state.last_match_count = 0
                 state.last_sent_count_before_match = 0
                 continue
 
-            if not self._should_trigger(rule, state, match, text, current):
+            is_new = self._is_new_match(state, match, text)
+            if is_new and state.cooldown_until is not None and current < state.cooldown_until:
+                # The pane may never change again, so look once more when the cooldown ends.
+                recheck_at = self._recheck_at.get(pane.terminal_id, state.cooldown_until)
+                self._recheck_at[pane.terminal_id] = min(recheck_at, state.cooldown_until)
+                if state.held_since is None or state.held_snippet != match.snippet:
+                    state.held_since = current
+                    state.held_snippet = match.snippet
+                continue
+
+            # Delays and "resets in 2h" count from when the message appeared.
+            seen_at = current
+            if state.held_since is not None and state.held_snippet == match.snippet:
+                seen_at = state.held_since
+            state.held_since = None
+
+            if not is_new:
                 # Track shrinking count if older duplicate matches scroll off the top.
                 if match.snippet == state.last_matched_snippet:
                     state.last_match_count = min(
@@ -589,12 +627,22 @@ class AutocmdEngine:
             sent_count_before = (
                 text[: match.match_start].count(rule.send) if rule.send else 0
             )
-            due_at, reason = compute_due_time(rule, match.parse_window, current)
+            state.handled_current_match = True
+            state.last_matched_snippet = match.snippet
+            state.last_match_count = match.match_count
+            state.last_sent_count_before_match = sent_count_before
+            state.answered_last_match = False
+
+            if state.last_fired_at is not None and current > state.last_fired_at + timedelta(
+                seconds=rule.cooldown_seconds + RETRY_WINDOW_SECONDS
+            ):
+                state.tries = 0
+            if rule.max_tries and state.tries >= rule.max_tries:
+                self._give_up(pane, rule, state.tries)
+                continue
+
+            due_at, reason = compute_due_time(rule, match.parse_window, seen_at)
             if due_at is None:
-                state.handled_current_match = True
-                state.last_matched_snippet = match.snippet
-                state.last_match_count = match.match_count
-                state.last_sent_count_before_match = sent_count_before
                 self._record_event(
                     "ignored",
                     rule_id=rule.id,
@@ -603,10 +651,15 @@ class AutocmdEngine:
                 )
                 continue
 
-            state.handled_current_match = True
-            state.last_matched_snippet = match.snippet
-            state.last_match_count = match.match_count
-            state.last_sent_count_before_match = sent_count_before
+            if state.tries and state.last_fired_at is not None:
+                # The last send did not help: wait longer before each further try.
+                if rule.retry_waits_seconds:
+                    wait = rule.retry_waits_seconds[
+                        min(state.tries, len(rule.retry_waits_seconds)) - 1
+                    ]
+                    due_at = max(due_at, state.last_fired_at + timedelta(seconds=wait))
+                of_max = f" of {rule.max_tries}" if rule.max_tries else ""
+                reason = f"{reason}; try {state.tries + 1}{of_max}"
 
             action = ScheduledAction(
                 terminal_id=pane.terminal_id,
@@ -643,17 +696,20 @@ class AutocmdEngine:
                     f"Will send {rule.send!r} to {pane.pane_id} at {due_str}",
                 )
 
-    @staticmethod
-    def _should_trigger(
-        rule: Rule,
-        state: RulePaneState,
-        match: MatchResult,
-        text: str,
-        current: datetime,
-    ) -> bool:
-        if state.cooldown_until is not None and current < state.cooldown_until:
-            return False
+    def _give_up(self, pane: PaneSnapshot, rule: Rule, tries: int) -> None:
+        self._record_event(
+            "gave up",
+            rule_id=rule.id,
+            pane_id=pane.pane_id,
+            detail=f"the message came back after {tries} tries; not sending {rule.send!r} again",
+        )
+        self._notify(
+            f"Autocmd gave up ({rule.id})",
+            f"{pane.pane_id} still shows the same problem after {tries} tries",
+        )
 
+    @staticmethod
+    def _is_new_match(state: RulePaneState, match: MatchResult, text: str) -> bool:
         if not state.handled_current_match:
             return True
 
@@ -671,6 +727,10 @@ class AutocmdEngine:
             sent_count_before = text[: match.match_start].count(state.last_sent_text)
             if sent_count_before > state.last_sent_count_before_match:
                 return True
+            # The counts stop growing once older lines scroll out of the lines we read. A match
+            # that has our text above it but none after it still came after our send.
+            if state.answered_last_match and sent_count_before:
+                return state.last_sent_text not in text[match.match_start :]
 
         return False
 
@@ -752,6 +812,8 @@ class AutocmdEngine:
             state.last_fired_at = current
             state.last_sent_text = action.send
             state.cooldown_until = current + timedelta(seconds=action.cooldown_seconds)
+            state.tries += 1
+            state.answered_last_match = True
         self._record_event(
             "sent",
             rule_id=action.rule_id,

@@ -635,6 +635,248 @@ class EngineTests(unittest.TestCase):
         engine.tick()
         self.assertEqual([a.pane_id for a in engine.pending_actions()], ["w1:good"])
 
+    # Bugs caught: 0, False positives: 0
+    def test_new_limit_during_cooldown_is_scheduled_once_it_ends(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 6, 17, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+        old = "You've hit your limit · resets 5pm (America/Los_Angeles)"
+        client.set_pane(pane_id="w1:p1", terminal_id="t1", text=old, revision=1)
+        engine.tick()
+        clock.advance(seconds=30)
+        engine.tick()
+        self.assertEqual(len(client.sent), 1)
+
+        # The answer to 'continue' is another limit. From here on the pane never changes.
+        clock.advance(seconds=10)
+        client.set_pane(
+            pane_id="w1:p1",
+            terminal_id="t1",
+            text=f"{old}\n> continue\nYou've hit your limit · resets 10pm (America/Los_Angeles)",
+            revision=2,
+        )
+        engine.tick()
+        self.assertEqual(engine.pending_actions(), [])
+
+        # The second look waits for the end of the cooldown instead of reading every tick.
+        reads = len(client.read_calls)
+        clock.advance(seconds=20)
+        engine.tick()
+        self.assertEqual(len(client.read_calls), reads)
+
+        clock.advance(seconds=30)
+        engine.tick()
+        self.assertEqual(
+            [a.due_at for a in engine.pending_actions()],
+            [datetime(2026, 12, 6, 22, 0, 30, tzinfo=LA_TZ)],
+        )
+        self.assertEqual(len(client.sent), 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_second_look_after_cooldown_survives_a_connection_error(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 6, 17, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+        old = "You've hit your limit · resets 5pm (America/Los_Angeles)"
+        client.set_pane(pane_id="w1:p1", terminal_id="t1", text=old, revision=1)
+        engine.tick()
+        clock.advance(seconds=30)
+        engine.tick()
+        self.assertEqual(len(client.sent), 1)
+        clock.advance(seconds=10)
+        client.set_pane(
+            pane_id="w1:p1",
+            terminal_id="t1",
+            text=f"{old}\n> continue\nYou've hit your limit · resets 10pm (America/Los_Angeles)",
+            revision=2,
+        )
+        engine.tick()
+
+        clock.advance(seconds=50)
+        client.read_error_once = HerdrConnectionError("timed out", request_sent=True)
+        with self.assertRaises(HerdrConnectionError):
+            engine.tick()
+        clock.advance(seconds=2)
+        engine.tick()
+        self.assertEqual(len(engine.pending_actions()), 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_held_back_limit_counts_from_when_it_appeared(self) -> None:
+        for resumed in (False, True):
+            with self.subTest(resumed=resumed):
+                clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+                client = FakeHerdrClient()
+                engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+                limit = "You've hit your limit · resets in 1h"
+                client.set_pane(pane_id="w1:p1", terminal_id="t1", text=limit, revision=1)
+                engine.tick()
+                clock.advance(hours=1, seconds=30)
+                engine.tick()
+                self.assertEqual(len(client.sent), 1)
+
+                # The same line again, 10 seconds into the cooldown.
+                text = f"{limit}\n> continue\n{limit}"
+                clock.advance(seconds=10)
+                client.set_pane(pane_id="w1:p1", terminal_id="t1", text=text, revision=2)
+                engine.tick()
+                appeared = clock.current
+                if resumed:
+                    # Someone gets the agent going again, and it hits the limit much later.
+                    client.set_pane(
+                        pane_id="w1:p1",
+                        terminal_id="t1",
+                        text=text,
+                        agent_status="working",
+                        revision=3,
+                    )
+                    engine.tick()
+                    clock.advance(minutes=30)
+                    text += f"\n{limit}"
+                    appeared = clock.current
+                    client.set_pane(pane_id="w1:p1", terminal_id="t1", text=text, revision=4)
+                else:
+                    clock.advance(seconds=50)
+                engine.tick()
+                self.assertEqual(
+                    [a.due_at for a in engine.pending_actions()],
+                    [appeared + timedelta(hours=1, seconds=30)],
+                )
+
+    # Bugs caught: 0, False positives: 0
+    def test_returning_error_is_retried_with_growing_waits_and_then_given_up(self) -> None:
+        # No retry settings: rules.toml files written before they existed get them too.
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "agy-404"
+            substring = "NOT_FOUND"
+            timing = "delay"
+            delay_seconds = 30
+            cooldown_seconds = 60
+            send = "continue"
+            """
+        )
+        start = datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ)
+        clock = FakeClock(start)
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        client.set_pane(pane_id="w1:p1", terminal_id="t1", text="NOT_FOUND", agent="agy")
+
+        def run(hours: float) -> list[float]:
+            """Tick every 2 seconds; every 'continue' gets the same error back at once."""
+            sent_at: list[float] = []
+            end = clock.current + timedelta(hours=hours)
+            while clock.current < end:
+                before = len(client.sent)
+                engine.tick()
+                if len(client.sent) > before:
+                    sent_at.append((clock.current - start).total_seconds())
+                    client.set_pane(
+                        pane_id="w1:p1",
+                        terminal_id="t1",
+                        # Several lines per try, so older ones scroll out of the 25 read.
+                        text=client.pane_text["w1:p1"] + "\n> continue\n\n\n\n\nNOT_FOUND\n>",
+                        agent="agy",
+                        revision=len(client.sent) + 1,
+                    )
+                clock.advance(seconds=2)
+            return sent_at
+
+        sent_at = run(hours=6)
+        waits = [later - earlier for earlier, later in zip(sent_at, sent_at[1:])]
+        self.assertEqual(sent_at[0], 30)
+        self.assertEqual(waits, [60, 120, 300, 600, 1800, 3600])
+        self.assertEqual(engine.pending_actions(), [])
+        self.assertEqual([e["kind"] for e in engine.recent_events()].count("gave up"), 1)
+        self.assertIn("gave up", client.notifications[-1][0])
+
+        # Hours later the same error is a new problem and gets a full set of tries again.
+        client.set_pane(
+            pane_id="w1:p1", terminal_id="t1", text="all good", agent="agy", revision=1000
+        )
+        engine.tick()
+        client.set_pane(
+            pane_id="w1:p1", terminal_id="t1", text="NOT_FOUND", agent="agy", revision=1001
+        )
+        self.assertEqual(len(run(hours=6)), 7)
+
+    # Bugs caught: 0, False positives: 0
+    def test_errors_far_apart_do_not_add_up_to_giving_up(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "agy-404"
+            substring = "NOT_FOUND"
+            timing = "delay"
+            delay_seconds = 30
+            max_tries = 2
+            send = "continue"
+            """
+        )
+        clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        # The agent works for 20 minutes after each 'continue', so every error is a new one.
+        text = ""
+        for i in range(5):
+            text += "\nNOT_FOUND"
+            client.set_pane(
+                pane_id="w1:p1", terminal_id="t1", text=text, agent="agy", revision=2 * i + 1
+            )
+            engine.tick()
+            clock.advance(seconds=30)
+            engine.tick()
+            self.assertEqual(len(client.sent), i + 1)
+            text += "\n> continue"
+            client.set_pane(
+                pane_id="w1:p1",
+                terminal_id="t1",
+                text=text,
+                agent="agy",
+                agent_status="working",
+                revision=2 * i + 2,
+            )
+            engine.tick()
+            clock.advance(minutes=20)
+
+        # The last 'continue' worked: the old errors above it must not start anything.
+        client.set_pane(
+            pane_id="w1:p1", terminal_id="t1", text=text + "\nDone.", agent="agy", revision=100
+        )
+        engine.tick()
+        self.assertEqual(engine.pending_actions(), [])
+        self.assertEqual(len(client.sent), 5)
+
+    # Bugs caught: 0, False positives: 0
+    def test_immediate_rules_keep_answering_repeated_prompts(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "confirm"
+            substring = "Press Enter to continue"
+            timing = "immediate"
+            cooldown_seconds = 10
+            only_when_idle = false
+            send = ""
+            send_mode = "pane_input"
+            """
+        )
+        clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        for i in range(20):
+            client.set_pane(
+                pane_id="w1:p1",
+                terminal_id="t1",
+                text=f"Step {i}: Press Enter to continue",
+                agent=None,
+                agent_status="unknown",
+                revision=i,
+            )
+            engine.tick()
+            self.assertEqual(len(client.sent), i + 1)
+            clock.advance(seconds=10)
+
 
 if __name__ == "__main__":
     unittest.main()

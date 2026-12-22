@@ -91,6 +91,44 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), "# user customized\n")
 
     # Bugs caught: 0, False positives: 0
+    def test_retry_limit_defaults_depend_on_timing_and_can_be_set_per_rule(self) -> None:
+        def rule(timing: str, extra: str = ""):
+            return parse_config_text(
+                f"""
+                [[rules]]
+                id = "r"
+                substring = "x"
+                timing = "{timing}"
+                send = "continue"
+                {extra}
+                """
+            ).rules[0]
+
+        # Rules that recover from an error are limited even in files that predate the settings.
+        for timing in ("delay", "parse_reset"):
+            self.assertGreater(rule(timing).max_tries, 0)
+            waits = rule(timing).retry_waits_seconds
+            self.assertEqual(list(waits), sorted(waits))
+            self.assertEqual((waits[0], waits[-1]), (60, 3600))
+        # Rules that answer prompts are not.
+        self.assertEqual(rule("immediate").max_tries, 0)
+        self.assertEqual(rule("immediate").retry_waits_seconds, ())
+
+        custom = rule("delay", "max_tries = 3\nretry_waits_seconds = [5, 7.5]")
+        self.assertEqual(custom.max_tries, 3)
+        self.assertEqual(custom.retry_waits_seconds, (5.0, 7.5))
+
+        for bad in (
+            "max_tries = -1",
+            "max_tries = 1.5",
+            "retry_waits_seconds = 60",
+            'retry_waits_seconds = ["60"]',
+            "retry_waits_seconds = [-1]",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                rule("delay", bad)
+
+    # Bugs caught: 0, False positives: 0
     def test_invalid_configs_raise_config_error(self) -> None:
         bad_configs = [
             # Duplicate rule ids
