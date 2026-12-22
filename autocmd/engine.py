@@ -59,10 +59,11 @@ class ScheduledAction:
     manual_schedule_id: str | None = None
     press_enter: bool = True
     target_label: str | None = None
-    # Why an overdue action is still waiting ("working", "blocked" or "unreachable").
+    # Why an overdue action is still waiting: "working", "blocked", "unreachable", or
+    # "unconfirmed" while an earlier send to the same pane is being checked.
     deferred_status: str | None = None
-    # True for immediate rules with only_when_idle = false: a retry, like the first try,
-    # goes out whatever the pane is doing.
+    # True for a send that is due at once with only_when_idle = false: a retry, like the
+    # first try, goes out whatever the pane is doing.
     any_status: bool = False
     unanswered: UnansweredSend | None = None
 
@@ -335,12 +336,18 @@ class AutocmdEngine:
             return
 
         for pane in panes:
+            if self._awaits_confirmation(pane.terminal_id):
+                continue
             sig = (pane.revision, pane.agent_status, pane.agent)
             if self._last_pane_signature.get(pane.terminal_id) == sig:
                 continue
-            # Stored after the scan, so a connection error leaves the pane due for another look.
-            self._scan_pane(pane, enabled_rules, current)
             self._last_pane_signature[pane.terminal_id] = sig
+            try:
+                self._scan_pane(pane, enabled_rules, current)
+            except HerdrConnectionError:
+                # The scan was cut short, so the pane needs another look.
+                self._last_pane_signature.pop(pane.terminal_id, None)
+                raise
 
     def _reconcile_panes(self, panes_by_term: dict[str, PaneSnapshot]) -> None:
         live_terms = set(panes_by_term.keys())
@@ -402,7 +409,7 @@ class AutocmdEngine:
                     self._pending.pop(key, None)
                     self._finish_manual_schedule(action.manual_schedule_id)
                     self._mark_sent(
-                        pane, action, current, "without an answer from Herdr, but it reached the pane"
+                        pane, action, current, "without an answer from Herdr", confirmed=False
                     )
                     continue
                 action.unanswered = None
@@ -422,6 +429,10 @@ class AutocmdEngine:
                 continue
 
             if current < action.due_at:
+                continue
+
+            if self._awaits_confirmation(action.terminal_id):
+                action.deferred_status = "unconfirmed"
                 continue
 
             if action.manual_schedule_id is not None:
@@ -456,6 +467,13 @@ class AutocmdEngine:
 
             self._execute_action(pane, action, current)
             self._pending.pop(key, None)
+
+    def _awaits_confirmation(self, terminal_id: str) -> bool:
+        """Whether a send to this terminal is unanswered. Typing more now would spoil the check."""
+        return any(
+            a.unanswered is not None and a.terminal_id == terminal_id
+            for a in self._pending.values()
+        )
 
     def _read_action_pane(self, pane: PaneSnapshot, action: ScheduledAction) -> str | None:
         """Read the text an action's rule looks at, or None if Herdr refuses the read."""
@@ -500,7 +518,11 @@ class AutocmdEngine:
         if action.matched_snippet not in screen:
             return True
         typed = " ".join(action.send.split())
-        return screen.count(typed) > " ".join(before.split()).count(typed)
+        old_screen = " ".join(before.split())
+        # The total can stay the same when an older copy scrolled out, so also count after the message.
+        after_message = screen.rpartition(action.matched_snippet)[2].count(typed)
+        old_after_message = old_screen.rpartition(action.matched_snippet)[2].count(typed)
+        return screen.count(typed) > old_screen.count(typed) or after_message > old_after_message
 
     def _scan_pane(
         self, pane: PaneSnapshot, enabled_rules: list[Rule], current: datetime
@@ -587,7 +609,7 @@ class AutocmdEngine:
                 only_when_idle=rule.only_when_idle,
                 cooldown_seconds=rule.cooldown_seconds,
                 has_agent_filter=bool(rule.agents),
-                any_status=rule.timing == "immediate" and not rule.only_when_idle,
+                any_status=due_at <= current and not rule.only_when_idle,
             )
 
             # Pending until the send went through, so a connection error leaves it queued.
@@ -700,7 +722,13 @@ class AutocmdEngine:
         return True
 
     def _mark_sent(
-        self, pane: PaneSnapshot, action: ScheduledAction, current: datetime, how: str
+        self,
+        pane: PaneSnapshot,
+        action: ScheduledAction,
+        current: datetime,
+        how: str,
+        *,
+        confirmed: bool = True,
     ) -> None:
         if action.manual_schedule_id is None:
             key = (action.terminal_id, action.rule_id)
@@ -716,7 +744,8 @@ class AutocmdEngine:
         )
         self._notify(
             f"Autocmd sent ({action.rule_id})",
-            f"Sent {action.send!r} to {pane.pane_id}",
+            f"Sent {action.send!r} to {pane.pane_id}"
+            + ("" if confirmed else ", but Herdr did not confirm it. Check the pane."),
         )
 
     def _send_to_pane(self, pane: PaneSnapshot, action: ScheduledAction) -> str:

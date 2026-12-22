@@ -74,7 +74,7 @@ class FakeHerdrClient:
         if self.read_error_once is not None:
             error, self.read_error_once = self.read_error_once, None
             raise error
-        text = self.pane_text.get(pane_id, "")
+        text = "\n".join(self.pane_text.get(pane_id, "").split("\n")[-lines:])
         return PaneReadSnapshot(pane_id=pane_id, text=text, revision=1, source=source)
 
     def prompt_agent(self, pane_id: str, text: str) -> dict:
@@ -508,6 +508,102 @@ class EngineTests(unittest.TestCase):
                     engine.tick()
                 self.assertEqual(len(client.sent), expected)
                 self.assertEqual(done, ["sched-1"])
+                # Someone who relies on the schedule can see that Herdr never confirmed it.
+                confirmed = "did not confirm" not in str(client.notifications[-1][1])
+                self.assertEqual(confirmed, not typed)
+
+    # Bugs caught: 0, False positives: 0
+    def test_unanswered_send_is_recognized_when_older_text_scrolled_out(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "short-window"
+            substring = "LIMIT"
+            lines = 3
+            timing = "delay"
+            delay_seconds = 10
+            send = "continue"
+            """
+        )
+        clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        client.set_pane(pane_id="w1:p1", terminal_id="t1", text="> continue\nLIMIT\n>")
+        engine.tick()
+        clock.advance(seconds=10)
+        # The three lines read contain one "continue" before and after it was typed.
+        client.connection_error_once = HerdrConnectionError("timed out", request_sent=True)
+        client.text_typed = True
+        with self.assertRaises(HerdrConnectionError):
+            engine.tick()
+        for _ in range(3):
+            clock.advance(seconds=2)
+            engine.tick()
+        self.assertEqual(client.sent, [])
+        self.assertEqual(engine.pending_actions(), [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_nothing_else_is_sent_to_a_pane_while_a_send_is_unconfirmed(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 6, 10, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(parse_config_text("rules = []\n"), client, now_fn=clock)
+        for pane_id, terminal_id in (("w1:p1", "t1"), ("w1:p2", "t2")):
+            client.set_pane(pane_id=pane_id, terminal_id=terminal_id, text="$", agent=None)
+
+        def schedule(name: str, pane: str, send: str, seconds: int) -> ManualSchedule:
+            return ManualSchedule(
+                id=name,
+                pane_id=f"w1:p{pane}",
+                terminal_id=f"t{pane}",
+                send=send,
+                send_mode="auto",
+                due_at=clock() + timedelta(seconds=seconds),
+                created_at=clock(),
+            )
+
+        engine.sync_manual_schedules(
+            [
+                schedule("first", "1", "cd project", 0),
+                schedule("second", "1", "make deploy", 2),
+                schedule("other-pane", "2", "ls", 2),
+            ]
+        )
+        client.connection_error_once = HerdrConnectionError("timed out", request_sent=True)
+        with self.assertRaises(HerdrConnectionError):
+            engine.tick()
+
+        clock.advance(seconds=2)
+        engine.tick()
+        self.assertEqual(client.sent, [("pane.send_input", "w1:p2", "ls")])
+        self.assertIsNone(engine.next_due_seconds())
+
+        clock.advance(seconds=2)
+        engine.tick()
+        self.assertEqual(
+            [text for _, pane_id, text in client.sent if pane_id == "w1:p1"],
+            ["cd project", "make deploy"],
+        )
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_pane_that_cannot_be_scanned_does_not_block_the_others(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 6, 14, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+        text = "You've hit your limit · resets 5pm (America/Los_Angeles)"
+        client.set_pane(pane_id="w1:bad", terminal_id="t1", text=text)
+        client.set_pane(pane_id="w1:good", terminal_id="t2", text=text)
+        real_read = client.read_pane
+
+        def read(pane_id: str, source: str, lines: int) -> PaneReadSnapshot:
+            if pane_id == "w1:bad":
+                raise ValueError("unexpected text")
+            return real_read(pane_id, source, lines)
+
+        client.read_pane = read
+        with self.assertRaises(ValueError):
+            engine.tick()
+        engine.tick()
+        self.assertEqual([a.pane_id for a in engine.pending_actions()], ["w1:good"])
 
 
 if __name__ == "__main__":
