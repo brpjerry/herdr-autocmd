@@ -479,7 +479,7 @@ class WatcherLifecycleTests(unittest.TestCase):
     # Bugs caught: 0, False positives: 0
     def test_attempts_on_a_stalled_server_get_rarer_up_to_a_limit(self) -> None:
         delays = [_retry_delay(2.0, failures) for failures in range(1, 5000)]
-        self.assertEqual(delays[0], 2.0)
+        self.assertEqual(delays[:5], [2.0, 4.0, 8.0, 16.0, 30.0])
         self.assertEqual(delays, sorted(delays))
         self.assertEqual(delays[-1], RECONNECT_MAX_DELAY_SECONDS)
         # Never faster than a poll interval that is longer than the limit.
@@ -501,8 +501,15 @@ class WatcherLifecycleTests(unittest.TestCase):
 
         server._dispatch = die_after_first_list
         server.start()
-        with patch("autocmd.daemon.REFUSED_EXIT_SECONDS", 0.3):
-            self._run_in_process(paths, max_ticks=1000)
+        started_at = time.monotonic()
+        with (
+            patch("autocmd.daemon.REFUSED_EXIT_SECONDS", 0.3),
+            patch("autocmd.daemon.RECONNECT_MAX_DELAY_SECONDS", 0.4),
+        ):
+            self._run_in_process(paths, max_ticks=10)
+        # It keeps trying for a while (a restart is quick), and then gives up by itself.
+        self.assertGreaterEqual(time.monotonic() - started_at, 0.3)
+        self.assertIn("appears to have stopped", paths.log_path.read_text(encoding="utf-8"))
         self.assertTrue(paths.socket_path.exists())
         self.assertEqual(is_watcher_running(paths), (False, None))
 
@@ -526,13 +533,32 @@ class WatcherLifecycleTests(unittest.TestCase):
         self.assertEqual(server.prompts, [("w1:p1", "continue")])
 
     # Bugs caught: 0, False positives: 0
+    def test_two_status_checks_at_once_do_not_look_like_a_watcher(self) -> None:
+        paths = make_paths(self.base, poll_interval=0.2)
+        paths.state_dir.mkdir()
+        seen_during_check: list[tuple[bool, int | None]] = []
+        real_flock = fcntl.flock
+
+        def check_again_while_locked(fd: int, operation: int) -> None:
+            real_flock(fd, operation)
+            if operation != fcntl.LOCK_UN and not seen_during_check:
+                seen_during_check.append((True, None))  # Only the outer check gets here.
+                seen_during_check[0] = is_watcher_running(paths)
+
+        paths.lock_path.touch()
+        with patch("autocmd.daemon.fcntl.flock", check_again_while_locked):
+            self.assertEqual(is_watcher_running(paths), (False, None))
+        self.assertEqual(seen_during_check, [(False, None)])
+
+    # Bugs caught: 0, False positives: 0
     def test_restart_replaces_the_watcher(self) -> None:
         paths = make_paths(self.base, poll_interval=0.2)
         server = MockHerdrSocketServer(paths.socket_path)
         server.start()
         self.addCleanup(server.close)
         self.addCleanup(stop_watcher, paths)
-        _, old_pid, _ = start_background_watcher(paths, ENTRYPOINT)
+        started, old_pid, message = start_background_watcher(paths, ENTRYPOINT)
+        self.assertTrue(started, message)
 
         code, output = self._cli(paths, "restart")
         self.assertEqual(code, 0, output)

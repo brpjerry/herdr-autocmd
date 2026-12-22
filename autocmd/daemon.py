@@ -133,7 +133,8 @@ def is_watcher_running(paths: RuntimePaths) -> tuple[bool, int | None]:
     try:
         with paths.lock_path.open("a+") as handle:
             try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # A shared lock, so that two checks at once do not take each other for a watcher.
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 pid_info = _read_json(paths.pid_path)
                 pid = pid_info.get("pid") if pid_info else None
