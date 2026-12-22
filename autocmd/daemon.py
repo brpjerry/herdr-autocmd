@@ -15,7 +15,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, TextIO
 
 from .config import Config, ConfigError, ensure_config_file, load_config
 from .engine import AutocmdEngine
@@ -24,6 +24,11 @@ from .schedules import load_schedules, remove_schedule
 from .time_parser import format_local_datetime
 
 logger = logging.getLogger("herdr_autocmd")
+
+# Longest pause between attempts while a live Herdr server does not answer.
+RECONNECT_MAX_DELAY_SECONDS = 30.0
+# A server that was killed leaves its socket file behind with nobody listening on it.
+REFUSED_EXIT_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -138,6 +143,43 @@ def is_watcher_running(paths: RuntimePaths) -> tuple[bool, int | None]:
                 return False, None
     except OSError:
         return False, None
+
+
+def _take_watcher_lock(handle: TextIO) -> bool:
+    """Take the single-instance lock, or return False if another watcher holds it.
+
+    is_watcher_running() also takes the lock for an instant, so one failed attempt proves nothing.
+    """
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+
+def _serves_current_socket(paths: RuntimePaths) -> bool:
+    """Whether the running watcher was started for the socket that exists now.
+
+    A restarted Herdr puts a new socket at the same path. The old server's watcher then still
+    holds the lock until it notices.
+    """
+    pid_info = _read_json(paths.pid_path) or {}
+    bound_to = (pid_info.get("socket_dev"), pid_info.get("socket_ino"))
+    return bound_to == _socket_identity(paths.socket_path)
+
+
+def _nobody_listens(exc: HerdrConnectionError) -> bool:
+    return isinstance(exc.__cause__, ConnectionRefusedError)
+
+
+def _retry_delay(poll_interval: float, failures: int) -> float:
+    """Pause after the given number of failed checks in a row: 1x, 2x, 4x... the poll interval."""
+    grown = poll_interval * 2 ** min(failures - 1, 10)
+    return max(poll_interval, min(grown, RECONNECT_MAX_DELAY_SECONDS))
 
 
 class _LocalTimeFormatter(logging.Formatter):
@@ -268,16 +310,26 @@ class ManualScheduleSyncer:
 
 
 def start_background_watcher(
-    paths: RuntimePaths, entrypoint_script: Path, *, timeout_seconds: float = 3.0
+    paths: RuntimePaths, entrypoint_script: Path, *, timeout_seconds: float = 10.0
 ) -> tuple[bool, int | None, str]:
-    """Ensure the background watcher is running for paths.socket_path.
+    """Ensure a background watcher is running for the Herdr server now at paths.socket_path.
 
-    Returns (started_new, pid, message).
+    Returns (started_new, pid, message). pid is None if no such watcher is running.
     """
     ensure_config_file(paths.config_dir, paths.default_rules_path)
     paths.state_dir.mkdir(parents=True, exist_ok=True)
 
+    deadline = time.monotonic() + timeout_seconds
     running, existing_pid = is_watcher_running(paths)
+    while running and existing_pid is None and time.monotonic() < deadline:
+        # Another watcher is starting and has not written its PID file yet.
+        time.sleep(0.05)
+        running, existing_pid = is_watcher_running(paths)
+    if running and not _serves_current_socket(paths):
+        _, stop_message = stop_watcher(paths)
+        running, existing_pid = is_watcher_running(paths)
+        if running and not _serves_current_socket(paths):
+            return False, None, f"the previous Herdr server's watcher did not stop: {stop_message}"
     if running:
         return False, existing_pid, f"already running (pid {existing_pid})"
 
@@ -288,7 +340,7 @@ def start_background_watcher(
     env["HERDR_SOCKET_PATH"] = str(paths.socket_path)
 
     # Close inherited stdout/stderr so Herdr's plugin command runner finishes immediately.
-    subprocess.Popen(
+    process = subprocess.Popen(
         [sys.executable, str(entrypoint_script), "run"],
         cwd=str(paths.plugin_root),
         env=env,
@@ -304,13 +356,18 @@ def start_background_watcher(
         running, pid = is_watcher_running(paths)
         if running and pid is not None:
             return True, pid, f"started (pid {pid})"
+        if not running and process.poll() is not None:
+            return False, None, f"watcher exited right away (check {paths.log_path})"
         time.sleep(0.05)
 
     return False, None, f"watcher did not report ready within {timeout_seconds:.1f}s (check {paths.log_path})"
 
 
-def stop_watcher(paths: RuntimePaths, *, timeout_seconds: float = 3.0) -> tuple[bool, str]:
-    """Stop the running watcher for paths.socket_path if active."""
+def stop_watcher(paths: RuntimePaths, *, timeout_seconds: float = 10.0) -> tuple[bool, str]:
+    """Stop the running watcher for paths.socket_path if active.
+
+    The timeout leaves room for a watcher that is waiting for an answer from Herdr.
+    """
     running, pid = is_watcher_running(paths)
     if not running:
         return False, "not running"
@@ -346,12 +403,12 @@ def run_daemon(
     configure_logging(paths.log_path, foreground=foreground)
 
     lock_handle = paths.lock_path.open("a+")
-    try:
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
+    if not _take_watcher_lock(lock_handle):
         logger.info("Watcher already running for %s; exiting.", paths.socket_path)
         lock_handle.close()
         return 0
+    # From here on, a PID file belongs to whoever holds the lock, not to a killed watcher.
+    paths.pid_path.unlink(missing_ok=True)
 
     stop_requested = False
 
@@ -377,9 +434,11 @@ def run_daemon(
         client.ping()
     except HerdrConnectionError as exc:
         logger.warning("Herdr server unreachable at %s: %s", paths.socket_path, exc)
-        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
-        lock_handle.close()
-        return 1
+        if _nobody_listens(exc):
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            lock_handle.close()
+            return 1
+        # The server is there but slow to answer: the loop below keeps trying.
 
     config_error: str | None = None
     try:
@@ -437,6 +496,7 @@ def run_daemon(
 
     ticks = 0
     consecutive_conn_errors = 0
+    refused_since: float | None = None
 
     try:
         while not stop_requested:
@@ -476,12 +536,20 @@ def run_daemon(
             try:
                 engine.tick()
                 consecutive_conn_errors = 0
+                refused_since = None
             except HerdrConnectionError as exc:
                 consecutive_conn_errors += 1
                 logger.warning(
                     "Herdr connection error (%d): %s", consecutive_conn_errors, exc
                 )
-                if consecutive_conn_errors >= 2 or _socket_identity(paths.socket_path) != sock_ident:
+                if _socket_identity(paths.socket_path) != sock_ident:
+                    logger.info("Herdr server appears to have stopped; exiting watcher.")
+                    break
+                if not _nobody_listens(exc):
+                    refused_since = None
+                elif refused_since is None:
+                    refused_since = time.monotonic()
+                elif time.monotonic() - refused_since >= REFUSED_EXIT_SECONDS:
                     logger.info("Herdr server appears to have stopped; exiting watcher.")
                     break
             except Exception:
@@ -509,7 +577,9 @@ def run_daemon(
 
             wait_seconds = engine.config.poll_interval_seconds
             next_due = engine.next_due_seconds()
-            if next_due is not None:
+            if consecutive_conn_errors:
+                wait_seconds = _retry_delay(wait_seconds, consecutive_conn_errors)
+            elif next_due is not None:
                 wait_seconds = min(wait_seconds, max(0.1, next_due))
 
             sleep_until = time.monotonic() + wait_seconds

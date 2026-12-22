@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import fcntl
+import functools
+import io
 import json
+import os
 from pathlib import Path
+import signal
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
+import herdr_autocmd
 from autocmd.daemon import (
+    RECONNECT_MAX_DELAY_SECONDS,
+    RuntimePaths,
+    _retry_delay,
     is_watcher_running,
     resolve_paths,
+    run_daemon,
     start_background_watcher,
     stop_watcher,
 )
@@ -35,6 +49,8 @@ class MockHerdrSocketServer:
         self.opened_plugin_panes: list[dict] = []
         self.notifications: list[dict] = []
         self.next_error: dict | None = None
+        # How many of the next requests to read but never answer, like a stalled server.
+        self.stall_requests = 0
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(str(socket_path))
@@ -67,6 +83,11 @@ class MockHerdrSocketServer:
                         break
                     data += chunk
                 if not data:
+                    continue
+                if self.stall_requests > 0:
+                    self.stall_requests -= 1
+                    conn.settimeout(30.0)
+                    conn.recv(1)  # Returns once the client gives up and closes.
                     continue
                 req = json.loads(data.decode("utf-8"))
                 resp = self._dispatch(req)
@@ -324,6 +345,239 @@ class DaemonAndClientTests(unittest.TestCase):
                 stop_watcher(paths)
                 if sock_path.exists():
                     server.close()
+
+
+IDLE_TRIGGER_PANE = {
+    "pane_id": "w1:p1",
+    "terminal_id": "term1",
+    "workspace_id": "w1",
+    "tab_id": "w1:t1",
+    "focused": True,
+    "agent": "claude",
+    "agent_status": "idle",
+    "revision": 1,
+}
+
+
+def make_paths(base: Path, *, poll_interval: float) -> RuntimePaths:
+    cfg_dir = base / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "rules.toml").write_text(
+        f"""
+        poll_interval_seconds = {poll_interval}
+        [[rules]]
+        id = "test-continue"
+        agents = ["claude"]
+        substring = "TRIGGER_CONTINUE"
+        timing = "immediate"
+        send = "continue"
+        """,
+        encoding="utf-8",
+    )
+    return resolve_paths(
+        plugin_root=REPO_ROOT,
+        config_dir=cfg_dir,
+        state_dir=base / "state",
+        socket_path=base / "herdr.sock",
+    )
+
+
+class WatcherLifecycleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def _run_in_process(self, paths: RuntimePaths, *, max_ticks: int) -> None:
+        """Run the watcher loop here, with a client that gives up after 0.2 seconds."""
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+        impatient_client = functools.partial(HerdrSocketClient, timeout=0.2)
+        with patch("autocmd.daemon.HerdrSocketClient", impatient_client):
+            run_daemon(paths, max_ticks=max_ticks)
+
+    def _cli(self, paths: RuntimePaths, *args: str) -> tuple[int, str]:
+        env = {
+            "HERDR_PLUGIN_ROOT": str(paths.plugin_root),
+            "HERDR_PLUGIN_CONFIG_DIR": str(paths.config_dir),
+            "HERDR_PLUGIN_STATE_DIR": str(paths.state_dir),
+            "HERDR_SOCKET_PATH": str(paths.socket_path),
+        }
+        out = io.StringIO()
+        with patch.dict(os.environ, env), redirect_stdout(out):
+            code = herdr_autocmd.main(list(args))
+        return code, out.getvalue()
+
+    # Bugs caught: 0, False positives: 0
+    def test_start_right_after_the_socket_was_replaced_moves_to_the_new_server(self) -> None:
+        # A long poll interval keeps the old watcher from noticing the new socket by itself.
+        paths = make_paths(self.base, poll_interval=30)
+        old_server = MockHerdrSocketServer(paths.socket_path)
+        old_server.start()
+        self.addCleanup(old_server.close)
+        started, old_pid, message = start_background_watcher(paths, ENTRYPOINT)
+        self.addCleanup(stop_watcher, paths)
+        self.assertTrue(started, message)
+
+        new_server = MockHerdrSocketServer(self.base / "new.sock")
+        new_server.panes = [IDLE_TRIGGER_PANE]
+        new_server.pane_text["w1:p1"] = "TRIGGER_CONTINUE"
+        new_server.start()
+        self.addCleanup(new_server.close)
+        os.replace(self.base / "new.sock", paths.socket_path)
+        old_server.socket_path = self.base / "gone.sock"
+
+        started, new_pid, message = start_background_watcher(paths, ENTRYPOINT)
+        self.assertTrue(started, message)
+        self.assertNotEqual(new_pid, old_pid)
+        self.assertEqual(is_watcher_running(paths), (True, new_pid))
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not new_server.prompts:
+            time.sleep(0.05)
+        self.assertEqual(new_server.prompts, [("w1:p1", "continue")])
+
+        # Now that a watcher serves this socket, another start leaves it alone.
+        started, pid, _ = start_background_watcher(paths, ENTRYPOINT)
+        self.assertEqual((started, pid), (False, new_pid))
+
+    # Bugs caught: 0, False positives: 0
+    def test_watcher_outlives_a_stalled_server(self) -> None:
+        for stage in ("at startup", "while running"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as tmp:
+                paths = make_paths(Path(tmp), poll_interval=0.2)
+                server = MockHerdrSocketServer(paths.socket_path)
+                server.panes = [IDLE_TRIGGER_PANE]
+                server.start()
+                try:
+                    if stage == "at startup":
+                        server.pane_text["w1:p1"] = "TRIGGER_CONTINUE"
+                        server.stall_requests = 3
+                    else:
+                        # Let the ping and one full check through, then stall.
+                        real_dispatch = server._dispatch
+
+                        def stall_after_first_read(req: dict) -> dict:
+                            if req["method"] == "pane.read" and not server.pane_text:
+                                server.pane_text["w1:p1"] = "TRIGGER_CONTINUE"
+                                server.panes = [{**IDLE_TRIGGER_PANE, "revision": 2}]
+                                server.stall_requests = 3
+                                return {
+                                    "id": req["id"],
+                                    "result": {
+                                        "read": {"pane_id": "w1:p1", "text": "", "revision": 1}
+                                    },
+                                }
+                            return real_dispatch(req)
+
+                        server._dispatch = stall_after_first_read
+                    self._run_in_process(paths, max_ticks=6)
+                    self.assertEqual(server.prompts, [("w1:p1", "continue")])
+                finally:
+                    server.close()
+
+    # Bugs caught: 0, False positives: 0
+    def test_attempts_on_a_stalled_server_get_rarer_up_to_a_limit(self) -> None:
+        delays = [_retry_delay(2.0, failures) for failures in range(1, 5000)]
+        self.assertEqual(delays[0], 2.0)
+        self.assertEqual(delays, sorted(delays))
+        self.assertEqual(delays[-1], RECONNECT_MAX_DELAY_SECONDS)
+        # Never faster than a poll interval that is longer than the limit.
+        self.assertEqual(_retry_delay(120.0, 1), 120.0)
+
+    # Bugs caught: 0, False positives: 0
+    def test_watcher_exits_when_nobody_listens_on_the_socket_any_more(self) -> None:
+        # A killed server leaves its socket file behind.
+        paths = make_paths(self.base, poll_interval=0.2)
+        server = MockHerdrSocketServer(paths.socket_path)
+        server.panes = [IDLE_TRIGGER_PANE]
+        real_dispatch = server._dispatch
+
+        def die_after_first_list(req: dict) -> dict:
+            if req["method"] == "pane.list":
+                server._stop.set()
+                server._sock.close()
+            return real_dispatch(req)
+
+        server._dispatch = die_after_first_list
+        server.start()
+        with patch("autocmd.daemon.REFUSED_EXIT_SECONDS", 0.3):
+            self._run_in_process(paths, max_ticks=1000)
+        self.assertTrue(paths.socket_path.exists())
+        self.assertEqual(is_watcher_running(paths), (False, None))
+
+    # Bugs caught: 0, False positives: 0
+    def test_watcher_starts_although_a_status_check_holds_the_lock_for_a_moment(self) -> None:
+        paths = make_paths(self.base, poll_interval=0.2)
+        server = MockHerdrSocketServer(paths.socket_path)
+        server.panes = [IDLE_TRIGGER_PANE]
+        server.pane_text["w1:p1"] = "TRIGGER_CONTINUE"
+        server.start()
+        self.addCleanup(server.close)
+        paths.state_dir.mkdir()
+        lock = paths.lock_path.open("a+")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        release = threading.Timer(0.1, fcntl.flock, (lock.fileno(), fcntl.LOCK_UN))
+        release.start()
+        self.addCleanup(release.join)
+
+        self._run_in_process(paths, max_ticks=1)
+        self.assertEqual(server.prompts, [("w1:p1", "continue")])
+
+    # Bugs caught: 0, False positives: 0
+    def test_restart_replaces_the_watcher(self) -> None:
+        paths = make_paths(self.base, poll_interval=0.2)
+        server = MockHerdrSocketServer(paths.socket_path)
+        server.start()
+        self.addCleanup(server.close)
+        self.addCleanup(stop_watcher, paths)
+        _, old_pid, _ = start_background_watcher(paths, ENTRYPOINT)
+
+        code, output = self._cli(paths, "restart")
+        self.assertEqual(code, 0, output)
+        running, new_pid = is_watcher_running(paths)
+        self.assertTrue(running)
+        self.assertNotEqual(new_pid, old_pid)
+
+    # Bugs caught: 0, False positives: 0
+    def test_restart_fails_if_the_old_watcher_does_not_stop(self) -> None:
+        paths = make_paths(self.base, poll_interval=0.2)
+        server = MockHerdrSocketServer(paths.socket_path)
+        server.start()
+        self.addCleanup(server.close)
+
+        # Stands in for a stuck watcher: it holds the lock and ignores SIGTERM.
+        paths.state_dir.mkdir()
+        lock = paths.lock_path.open("a+")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        stuck = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+                "print('ready', flush=True); time.sleep(60)",
+            ],
+            stdout=subprocess.PIPE,
+        )
+        self.addCleanup(stuck.wait)
+        self.addCleanup(stuck.kill)
+        self.addCleanup(stuck.stdout.close)
+        stuck.stdout.readline()
+        ident = os.stat(paths.socket_path)
+        paths.pid_path.write_text(
+            json.dumps(
+                {"pid": stuck.pid, "socket_dev": ident.st_dev, "socket_ino": ident.st_ino}
+            ),
+            encoding="utf-8",
+        )
+
+        impatient_stop = functools.partial(stop_watcher, timeout_seconds=0.3)
+        with patch("herdr_autocmd.stop_watcher", impatient_stop):
+            code, output = self._cli(paths, "restart")
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("still", output)
 
 
 if __name__ == "__main__":
