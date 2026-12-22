@@ -416,7 +416,8 @@ class EngineTests(unittest.TestCase):
                 clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
                 client = FakeHerdrClient()
                 engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
-                text = "You've hit your limit · resets 5pm (America/Los_Angeles)"
+                # The sent text also stands above the limit, as it does after an earlier one.
+                text = "> continue\nYou've hit your limit · resets 5pm (America/Los_Angeles)"
                 client.set_pane(pane_id="w1:p1", terminal_id="t1", text=text)
                 engine.tick()
 
@@ -438,6 +439,7 @@ class EngineTests(unittest.TestCase):
                 clock.advance(minutes=5)
                 engine.tick()
                 self.assertEqual(client.sent, [])
+                self.assertEqual(engine.pending_actions(), [])
 
     # Bugs caught: 0, False positives: 0
     def test_send_without_an_answer_is_repeated_only_if_it_was_not_typed(self) -> None:
@@ -745,60 +747,144 @@ class EngineTests(unittest.TestCase):
     # Bugs caught: 0, False positives: 0
     def test_returning_error_is_retried_with_growing_waits_and_then_given_up(self) -> None:
         # No retry settings: rules.toml files written before they existed get them too.
+        defaults = [60, 120, 300, 600, 1800, 3600]
+        for name, settings, error, expected_waits in (
+            ("defaults", "", "NOT_FOUND", defaults),
+            ("sent text in a hint below", "", "NOT_FOUND\n/upgrade to continue now", defaults),
+            ("sent text in the message", "", "NOT_FOUND, type continue to retry", defaults),
+            (
+                "last wait repeats",
+                "max_tries = 5\nretry_waits_seconds = [60, 120]",
+                "NOT_FOUND",
+                [60, 120, 120, 120],
+            ),
+            ("cooldown only", "max_tries = 3\nretry_waits_seconds = []", "NOT_FOUND", [60, 60]),
+        ):
+            with self.subTest(name):
+                cfg = parse_config_text(
+                    f"""
+                    [[rules]]
+                    id = "agy-404"
+                    substring = "NOT_FOUND"
+                    timing = "delay"
+                    delay_seconds = 30
+                    cooldown_seconds = 60
+                    send = "continue"
+                    {settings}
+                    """
+                )
+                start = datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ)
+                clock = FakeClock(start)
+                client = FakeHerdrClient()
+                engine = AutocmdEngine(cfg, client, now_fn=clock)
+                client.set_pane(pane_id="w1:p1", terminal_id="t1", text=error, agent="agy")
+                last_reason = ""
+
+                def run(hours: float) -> list[float]:
+                    """Tick every 2 seconds; every 'continue' gets the same error back at once."""
+                    nonlocal last_reason
+                    sent_at: list[float] = []
+                    end = clock.current + timedelta(hours=hours)
+                    while clock.current < end:
+                        before = len(client.sent)
+                        last_reason = next(
+                            (a.reason for a in engine.pending_actions()), last_reason
+                        )
+                        engine.tick()
+                        if len(client.sent) > before:
+                            sent_at.append((clock.current - start).total_seconds())
+                            client.set_pane(
+                                pane_id="w1:p1",
+                                terminal_id="t1",
+                                # Several lines per try, so older ones scroll out of the 25 read.
+                                text=client.pane_text["w1:p1"]
+                                + f"\n> continue\n\n\n\n\n{error}\n>",
+                                agent="agy",
+                                revision=len(client.sent) + 1,
+                            )
+                        clock.advance(seconds=2)
+                    return sent_at
+
+                sent_at = run(hours=6)
+                waits = [later - earlier for earlier, later in zip(sent_at, sent_at[1:])]
+                self.assertEqual(sent_at[0], 30)
+                self.assertEqual(waits, expected_waits)
+                self.assertEqual(engine.pending_actions(), [])
+                self.assertEqual([e["kind"] for e in engine.recent_events()].count("gave up"), 1)
+                self.assertIn("gave up", client.notifications[-1][0])
+                if expected_waits[-1] > 60:
+                    # Status explains the wait that applies, not the rule's 30 seconds.
+                    self.assertIn(f"{expected_waits[-1]}s", last_reason)
+                    self.assertIn(f"try {len(sent_at)} of {len(sent_at)}", last_reason)
+
+                # Hours later the same error is a new problem and gets a full set of tries again.
+                client.set_pane(
+                    pane_id="w1:p1", terminal_id="t1", text="all good", agent="agy", revision=1000
+                )
+                engine.tick()
+                client.set_pane(
+                    pane_id="w1:p1", terminal_id="t1", text=error, agent="agy", revision=1001
+                )
+                self.assertEqual(len(run(hours=6)), len(sent_at))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_send_that_never_shows_up_does_not_repeat_an_unlimited_rule(self) -> None:
         cfg = parse_config_text(
             """
             [[rules]]
-            id = "agy-404"
-            substring = "NOT_FOUND"
-            timing = "delay"
-            delay_seconds = 30
-            cooldown_seconds = 60
+            id = "hotkey"
+            substring = "Hit the key"
+            timing = "immediate"
+            cooldown_seconds = 10
+            only_when_idle = false
+            send = "r"
+            send_mode = "pane_input"
+            """
+        )
+        clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        for i in range(10):
+            # The prompt stays, and nothing below it shows the key that was sent.
+            client.set_pane(
+                pane_id="w1:p1",
+                terminal_id="t1",
+                text=f"Transfer ready\nHit the key\n{i}",
+                agent=None,
+                agent_status="unknown",
+                revision=i,
+            )
+            engine.tick()
+            clock.advance(seconds=20)
+        self.assertEqual(len(client.sent), 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_limit_beyond_the_maximum_wait_is_ignored_not_given_up(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "limit"
+            substring = "limit"
+            timing = "parse_reset"
+            buffer_seconds = 0
+            max_tries = 1
             send = "continue"
             """
         )
-        start = datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ)
-        clock = FakeClock(start)
+        clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
         client = FakeHerdrClient()
         engine = AutocmdEngine(cfg, client, now_fn=clock)
-        client.set_pane(pane_id="w1:p1", terminal_id="t1", text="NOT_FOUND", agent="agy")
-
-        def run(hours: float) -> list[float]:
-            """Tick every 2 seconds; every 'continue' gets the same error back at once."""
-            sent_at: list[float] = []
-            end = clock.current + timedelta(hours=hours)
-            while clock.current < end:
-                before = len(client.sent)
-                engine.tick()
-                if len(client.sent) > before:
-                    sent_at.append((clock.current - start).total_seconds())
-                    client.set_pane(
-                        pane_id="w1:p1",
-                        terminal_id="t1",
-                        # Several lines per try, so older ones scroll out of the 25 read.
-                        text=client.pane_text["w1:p1"] + "\n> continue\n\n\n\n\nNOT_FOUND\n>",
-                        agent="agy",
-                        revision=len(client.sent) + 1,
-                    )
-                clock.advance(seconds=2)
-            return sent_at
-
-        sent_at = run(hours=6)
-        waits = [later - earlier for earlier, later in zip(sent_at, sent_at[1:])]
-        self.assertEqual(sent_at[0], 30)
-        self.assertEqual(waits, [60, 120, 300, 600, 1800, 3600])
-        self.assertEqual(engine.pending_actions(), [])
-        self.assertEqual([e["kind"] for e in engine.recent_events()].count("gave up"), 1)
-        self.assertIn("gave up", client.notifications[-1][0])
-
-        # Hours later the same error is a new problem and gets a full set of tries again.
-        client.set_pane(
-            pane_id="w1:p1", terminal_id="t1", text="all good", agent="agy", revision=1000
-        )
+        client.set_pane(pane_id="w1:p1", terminal_id="t1", text="5-hour limit, resets in 1m")
         engine.tick()
+        clock.advance(minutes=1)
+        engine.tick()
+        self.assertEqual(len(client.sent), 1)
         client.set_pane(
-            pane_id="w1:p1", terminal_id="t1", text="NOT_FOUND", agent="agy", revision=1001
+            pane_id="w1:p1", terminal_id="t1", text="weekly limit, resets in 72h", revision=2
         )
-        self.assertEqual(len(run(hours=6)), 7)
+        clock.advance(minutes=2)
+        engine.tick()
+        self.assertEqual(engine.recent_events()[-1]["kind"], "ignored")
 
     # Bugs caught: 0, False positives: 0
     def test_errors_far_apart_do_not_add_up_to_giving_up(self) -> None:
