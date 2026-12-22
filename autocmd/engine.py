@@ -458,6 +458,8 @@ class AutocmdEngine:
             ):
                 self._pending.pop(key, None)
                 self._rule_state.setdefault(key, RulePaneState()).interrupted = action
+                # Look at the pane again even if this check ends before it gets there.
+                self._last_pane_signature.pop(pane.terminal_id, None)
                 self._record_event(
                     "cancelled",
                     rule_id=action.rule_id,
@@ -726,7 +728,7 @@ class AutocmdEngine:
         background agent finishes or fails, it wakes the session, which hits the limit again.
         Errors that a fixed delay waits for can be over by then, so those sends stay cancelled.
         """
-        if state.interrupted is None or pane.agent_status == "working":
+        if state.interrupted is None or pane.agent_status in ("working", "blocked"):
             return
         action, state.interrupted = state.interrupted, None
         if rule.timing != "parse_reset" or action.due_at <= current:

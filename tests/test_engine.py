@@ -252,6 +252,7 @@ class EngineTests(unittest.TestCase):
             clock.advance(seconds=2)
             show("idle", revision + 1)
             self.assertEqual([a.due_at for a in engine.pending_actions()], [due_at])
+        self.assertEqual(len(client.notifications), 1)
 
         clock.current = due_at
         engine.tick()
@@ -276,8 +277,56 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(client.sent, [])
 
     # Bugs caught: 0, False positives: 0
-    def test_a_send_is_not_put_back_while_the_pane_is_still_working(self) -> None:
-        # Without only_when_idle, working panes are scanned too.
+    def test_a_resumed_pane_without_the_message_gets_no_send(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+
+        limit = "You've hit your limit · resets 5pm (America/Los_Angeles)"
+        for revision, (status, text) in enumerate(
+            (("idle", limit), ("working", limit), ("idle", "All done.")), start=1
+        ):
+            client.set_pane(
+                pane_id="w1:p1", terminal_id="t1", text=text, agent_status=status, revision=revision
+            )
+            engine.tick()
+            clock.advance(minutes=5)
+        clock.advance(hours=1)
+        engine.tick()
+        self.assertEqual(client.sent, [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_send_is_put_back_when_another_pane_could_not_be_read(self) -> None:
+        # The failed read ends the check before it gets to the pane that was briefly active.
+        clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+
+        def show(status: str, other_revision: int) -> None:
+            client.set_pane(
+                pane_id="w1:p1", terminal_id="t1", text="other", revision=other_revision
+            )
+            client.set_pane(
+                pane_id="w1:p2",
+                terminal_id="t2",
+                text="You've hit your limit · resets 5pm (America/Los_Angeles)",
+                agent_status=status,
+            )
+
+        show("idle", 1)
+        engine.tick()
+        show("working", 2)
+        client.read_error_once = HerdrConnectionError("timed out")
+        with self.assertRaises(HerdrConnectionError):
+            engine.tick()
+        self.assertEqual(engine.pending_actions(), [])
+        show("idle", 2)
+        engine.tick()
+        self.assertEqual([a.pane_id for a in engine.pending_actions()], ["w1:p2"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_send_is_not_put_back_until_the_pane_is_idle(self) -> None:
+        # Without only_when_idle, working and blocked panes are scanned too.
         clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
         client = FakeHerdrClient()
         config = parse_config_text(
@@ -295,7 +344,7 @@ class EngineTests(unittest.TestCase):
 
         text = "You've hit your limit · resets 5pm (America/Los_Angeles)"
         pending = []
-        for revision, status in enumerate(("idle", "working", "working", "idle"), start=1):
+        for revision, status in enumerate(("idle", "working", "blocked", "idle"), start=1):
             client.set_pane(
                 pane_id="w1:p1", terminal_id="t1", text=text, agent_status=status, revision=revision
             )
