@@ -395,7 +395,12 @@ class AutocmdEngine:
     def _process_pending(
         self, panes_by_term: dict[str, PaneSnapshot], current: datetime
     ) -> None:
-        for key, action in list(self._pending.items()):
+        # Settle unanswered sends first, then go by due time, so that commands that had to wait
+        # for one keep their order.
+        in_order = sorted(
+            self._pending.items(), key=lambda item: (item[1].unanswered is None, item[1].due_at)
+        )
+        for key, action in in_order:
             pane = panes_by_term.get(action.terminal_id)
             if pane is None:
                 self._pending.pop(key, None)
@@ -466,7 +471,6 @@ class AutocmdEngine:
                 continue
 
             self._execute_action(pane, action, current)
-            self._pending.pop(key, None)
 
     def _awaits_confirmation(self, terminal_id: str) -> bool:
         """Whether a send to this terminal is unanswered. Typing more now would spoil the check."""
@@ -475,9 +479,12 @@ class AutocmdEngine:
             for a in self._pending.values()
         )
 
+    def _rule_for(self, action: ScheduledAction) -> Rule | None:
+        return next((r for r in self.config.rules if r.id == action.rule_id), None)
+
     def _read_action_pane(self, pane: PaneSnapshot, action: ScheduledAction) -> str | None:
         """Read the text an action's rule looks at, or None if Herdr refuses the read."""
-        rule = next((r for r in self.config.rules if r.id == action.rule_id), None)
+        rule = self._rule_for(action)
         source = rule.source if rule else self.config.default_source
         lines = rule.lines if rule else self.config.default_lines
         try:
@@ -509,20 +516,26 @@ class AutocmdEngine:
             return True  # Nothing to compare, so don't risk typing it twice.
         if after == before:
             return False
-        if action.manual_schedule_id is not None or not action.send.strip():
+        rule = self._rule_for(action)
+        if rule is None or not action.send.strip():
             return True
 
         # Something else, such as a clock, may have changed the screen. Repeat a rule's text
         # only if its message is still there and the text did not appear.
-        screen = " ".join(after.split())
-        if action.matched_snippet not in screen:
+        message = find_rule_match(rule, after)
+        if message is None or message.snippet != action.matched_snippet:
             return True
-        typed = " ".join(action.send.split())
-        old_screen = " ".join(before.split())
-        # The total can stay the same when an older copy scrolled out, so also count after the message.
-        after_message = screen.rpartition(action.matched_snippet)[2].count(typed)
-        old_after_message = old_screen.rpartition(action.matched_snippet)[2].count(typed)
-        return screen.count(typed) > old_screen.count(typed) or after_message > old_after_message
+        old_message = find_rule_match(rule, before)
+        old_end = old_message.match_end if old_message else len(before)
+
+        def typed_in(text: str) -> int:
+            return " ".join(text.split()).count(" ".join(action.send.split()))
+
+        # The total can stay the same when an older copy scrolled out, so also count below the
+        # message.
+        return typed_in(after) > typed_in(before) or (
+            typed_in(after[message.match_end :]) > typed_in(before[old_end:])
+        )
 
     def _scan_pane(
         self, pane: PaneSnapshot, enabled_rules: list[Rule], current: datetime
@@ -616,7 +629,6 @@ class AutocmdEngine:
             self._pending[key] = action
             if due_at <= current:
                 self._execute_action(pane, action, current)
-                self._pending.pop(key, None)
             else:
                 due_str = format_local_datetime(due_at)
                 detail = f"scheduled {rule.send!r} for {due_str} ({reason})"
@@ -667,8 +679,8 @@ class AutocmdEngine:
     ) -> bool:
         """Execute a scheduled action. Returns False only if deferred for retry.
 
-        Raises HerdrConnectionError after marking the action for a retry; the caller must
-        leave it pending in that case.
+        Raises HerdrConnectionError after marking the action for a retry, and leaves it pending.
+        Once Herdr answered, a rule's action is no longer pending. The caller removes manual ones.
         """
         state: RulePaneState | None = None
         if action.manual_schedule_id is None:
@@ -715,9 +727,13 @@ class AutocmdEngine:
                 detail=f"failed to send {action.send!r}: {exc}",
             )
             if state is not None:
+                self._pending.pop(key, None)
                 state.cooldown_until = current + timedelta(seconds=action.cooldown_seconds)
             return True
 
+        if state is not None:
+            # Before anything that could fail, or the text would be sent again.
+            self._pending.pop(key, None)
         self._mark_sent(pane, action, current, f"via {used_method}")
         return True
 

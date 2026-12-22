@@ -514,33 +514,59 @@ class EngineTests(unittest.TestCase):
 
     # Bugs caught: 0, False positives: 0
     def test_unanswered_send_is_recognized_when_older_text_scrolled_out(self) -> None:
+        # The three lines read contain the sent text once before and once after it was typed.
+        for regex, send, before in (
+            ("LIMIT", "continue", "> continue\nLIMIT\n>"),
+            ("^READY$", "echo READY", "> echo READY\nREADY\n>"),  # Contains the message itself.
+        ):
+            with self.subTest(send=send):
+                cfg = parse_config_text(
+                    f"""
+                    [[rules]]
+                    id = "short-window"
+                    regex = "{regex}"
+                    lines = 3
+                    timing = "delay"
+                    delay_seconds = 10
+                    send = "{send}"
+                    """
+                )
+                clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+                client = FakeHerdrClient()
+                engine = AutocmdEngine(cfg, client, now_fn=clock)
+                client.set_pane(pane_id="w1:p1", terminal_id="t1", text=before)
+                engine.tick()
+                clock.advance(seconds=10)
+                client.connection_error_once = HerdrConnectionError("timed out", request_sent=True)
+                client.text_typed = True
+                with self.assertRaises(HerdrConnectionError):
+                    engine.tick()
+                for _ in range(3):
+                    clock.advance(seconds=2)
+                    engine.tick()
+                self.assertEqual(client.sent, [])
+                self.assertEqual(engine.pending_actions(), [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_sent_action_is_not_repeated_when_recording_it_fails(self) -> None:
         cfg = parse_config_text(
             """
             [[rules]]
-            id = "short-window"
+            id = "once"
             substring = "LIMIT"
-            lines = 3
-            timing = "delay"
-            delay_seconds = 10
+            timing = "immediate"
+            cooldown_seconds = inf
             send = "continue"
             """
         )
         clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
         client = FakeHerdrClient()
         engine = AutocmdEngine(cfg, client, now_fn=clock)
-        client.set_pane(pane_id="w1:p1", terminal_id="t1", text="> continue\nLIMIT\n>")
+        client.set_pane(pane_id="w1:p1", terminal_id="t1", text="LIMIT")
+        with self.assertRaises(OverflowError):
+            engine.tick()
         engine.tick()
-        clock.advance(seconds=10)
-        # The three lines read contain one "continue" before and after it was typed.
-        client.connection_error_once = HerdrConnectionError("timed out", request_sent=True)
-        client.text_typed = True
-        with self.assertRaises(HerdrConnectionError):
-            engine.tick()
-        for _ in range(3):
-            clock.advance(seconds=2)
-            engine.tick()
-        self.assertEqual(client.sent, [])
-        self.assertEqual(engine.pending_actions(), [])
+        self.assertEqual(len(client.sent), 1)
 
     # Bugs caught: 0, False positives: 0
     def test_nothing_else_is_sent_to_a_pane_while_a_send_is_unconfirmed(self) -> None:
@@ -561,10 +587,14 @@ class EngineTests(unittest.TestCase):
                 created_at=clock(),
             )
 
+        # "third" is known first, so the order of sending has to come from the due times.
+        third = schedule("third", "1", "make deploy", 2)
+        engine.sync_manual_schedules([third])
         engine.sync_manual_schedules(
             [
-                schedule("first", "1", "cd project", 0),
-                schedule("second", "1", "make deploy", 2),
+                third,
+                schedule("first", "1", "pwd", 0),
+                schedule("second", "1", "cd project", 1),
                 schedule("other-pane", "2", "ls", 2),
             ]
         )
@@ -581,7 +611,7 @@ class EngineTests(unittest.TestCase):
         engine.tick()
         self.assertEqual(
             [text for _, pane_id, text in client.sent if pane_id == "w1:p1"],
-            ["cd project", "make deploy"],
+            ["pwd", "cd project", "make deploy"],
         )
 
     # Bugs caught: 0, False positives: 0
