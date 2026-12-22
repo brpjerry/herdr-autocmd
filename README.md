@@ -31,7 +31,7 @@ herdr plugin install brpjerry/herdr-autocmd
 Or link this directory for local development:
 
 ```bash
-herdr plugin link /home/imouto/Documents/Github/herdr-autocmd
+herdr plugin link /path/to/herdr-autocmd
 ```
 
 Because `[[startup]]` hooks run when a Herdr server starts, start the watcher immediately for your currently running session with:
@@ -181,3 +181,9 @@ python3 herdr_autocmd.py test-match --agent claude "You've hit your limit · res
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+CI runs the same command on every pull request and push to `main`, with Python 3.11 and 3.14.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
