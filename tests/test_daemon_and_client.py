@@ -16,7 +16,7 @@ from autocmd.daemon import (
     start_background_watcher,
     stop_watcher,
 )
-from autocmd.herdr_client import HerdrApiError, HerdrSocketClient
+from autocmd.herdr_client import HerdrApiError, HerdrConnectionError, HerdrSocketClient
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ENTRYPOINT = REPO_ROOT / "herdr_autocmd.py"
@@ -231,6 +231,23 @@ class DaemonAndClientTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "agent_blocked")
             finally:
                 server.close()
+
+    # Bugs caught: 0, False positives: 0
+    def test_socket_client_tells_unsent_requests_from_unanswered_ones(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / "herdr.sock"
+            client = HerdrSocketClient(str(sock_path), timeout=0.2)
+            with self.assertRaises(HerdrConnectionError) as ctx:
+                client.prompt_agent("w1:p1", "continue")
+            self.assertFalse(ctx.exception.request_sent)
+
+            # A listener that never answers: the request goes out, then the client times out.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stalled:
+                stalled.bind(str(sock_path))
+                stalled.listen(1)
+                with self.assertRaises(HerdrConnectionError) as ctx:
+                    client.prompt_agent("w1:p1", "continue")
+                self.assertTrue(ctx.exception.request_sent)
 
     # Bugs caught: 0, False positives: 0
     def test_background_watcher_single_instance_fires_and_exits_on_server_stop(self) -> None:

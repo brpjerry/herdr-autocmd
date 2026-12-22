@@ -9,7 +9,15 @@ from typing import Any, Protocol
 
 
 class HerdrConnectionError(RuntimeError):
-    """Raised when the local Herdr API socket cannot be reached."""
+    """Raised when the local Herdr API socket cannot be reached or gives no usable answer.
+
+    request_sent is True when the whole request went out before the failure, so Herdr may
+    have acted on it even though no answer arrived.
+    """
+
+    def __init__(self, message: str, *, request_sent: bool = False) -> None:
+        super().__init__(message)
+        self.request_sent = request_sent
 
 
 class HerdrApiError(RuntimeError):
@@ -98,27 +106,31 @@ class HerdrSocketClient:
         }
         encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
 
+        request_sent = False
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(self.timeout)
                 sock.connect(self.socket_path)
                 sock.sendall(encoded)
+                request_sent = True
                 response_line = self._read_line(sock)
         except OSError as exc:
             raise HerdrConnectionError(
-                f"failed to communicate with Herdr socket {self.socket_path}: {exc}"
+                f"failed to communicate with Herdr socket {self.socket_path}: {exc}",
+                request_sent=request_sent,
             ) from exc
 
         if not response_line:
             raise HerdrConnectionError(
-                f"Herdr socket {self.socket_path} closed without a response"
+                f"Herdr socket {self.socket_path} closed without a response",
+                request_sent=True,
             )
 
         try:
             response = json.loads(response_line)
         except json.JSONDecodeError as exc:
             raise HerdrConnectionError(
-                f"invalid JSON response from Herdr: {exc}"
+                f"invalid JSON response from Herdr: {exc}", request_sent=True
             ) from exc
 
         if "error" in response:
@@ -130,7 +142,9 @@ class HerdrSocketClient:
 
         result = response.get("result")
         if not isinstance(result, dict):
-            raise HerdrConnectionError("unexpected Herdr response without result object")
+            raise HerdrConnectionError(
+                "unexpected Herdr response without result object", request_sent=True
+            )
         return result
 
     @staticmethod
