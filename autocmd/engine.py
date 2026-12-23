@@ -27,6 +27,10 @@ UNANSWERED_SEND_RECHECK_SECONDS = 2.0
 # problem: the send worked, so the rule's tries start over.
 RETRY_WINDOW_SECONDS = 300.0
 
+# How long a due send waits for the agent it is meant for. Agent detection can drop out for a
+# moment, but a pane that stays without the agent is being used for something else.
+AGENT_RETURN_SECONDS = 600.0
+
 
 @dataclass(frozen=True)
 class MatchResult:
@@ -63,9 +67,11 @@ class ScheduledAction:
     manual_schedule_id: str | None = None
     press_enter: bool = True
     target_label: str | None = None
-    # Why an overdue action is still waiting: "working", "blocked", "unreachable", or
-    # "unconfirmed" while an earlier send to the same pane is being checked.
+    # Why an overdue action is still waiting: "working", "blocked", "unreachable", "agent gone",
+    # or "unconfirmed" while an earlier send to the same pane is being checked.
     deferred_status: str | None = None
+    # Since when a due send finds its pane without the agent it is meant for.
+    agent_gone_since: datetime | None = None
     # True for a send that is due at once with only_when_idle = false: a retry, like the
     # first try, goes out whatever the pane is doing.
     any_status: bool = False
@@ -491,6 +497,9 @@ class AutocmdEngine:
                     self._finish_manual_schedule(action.manual_schedule_id)
                 continue
 
+            if self._waits_for_agent(pane, action, current):
+                continue
+
             if action.only_when_idle and pane.agent_status == "working":
                 action.deferred_status = "working"
                 continue
@@ -506,6 +515,43 @@ class AutocmdEngine:
                 continue
 
             self._execute_action(pane, action, current)
+
+    def _waits_for_agent(
+        self, pane: PaneSnapshot, action: ScheduledAction, current: datetime
+    ) -> bool:
+        """Hold a due send while its pane does not show the agent its rule is for.
+
+        Cancels the send if the agent stays away: the text would go to a shell, to another
+        program or to another agent.
+        """
+        rule = self._rule_for(action)
+        if rule is None or rule.matches_agent(pane.agent, pane.display_agent):
+            action.agent_gone_since = None
+            return False
+
+        expected = "/".join(rule.agents)
+        found = pane.agent or pane.display_agent or "no agent"
+        if action.agent_gone_since is None:
+            action.agent_gone_since = current
+            action.deferred_status = "agent gone"
+            self._record_event(
+                "waiting",
+                rule_id=action.rule_id,
+                pane_id=pane.pane_id,
+                detail=f"pane shows {found} instead of {expected}; waiting for the agent to return",
+            )
+        elif current >= action.agent_gone_since + timedelta(seconds=AGENT_RETURN_SECONDS):
+            self._pending.pop((action.terminal_id, action.rule_id), None)
+            self._record_event(
+                "cancelled",
+                rule_id=action.rule_id,
+                pane_id=pane.pane_id,
+                detail=(
+                    f"pane showed {found} instead of {expected} for "
+                    f"{AGENT_RETURN_SECONDS / 60:g} minutes; {action.send!r} was not sent"
+                ),
+            )
+        return True
 
     def _awaits_confirmation(self, terminal_id: str) -> bool:
         """Whether a send to this terminal is unanswered. Typing more now would spoil the check."""
