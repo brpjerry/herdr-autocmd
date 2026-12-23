@@ -18,7 +18,8 @@ A simple, dependency-free [Herdr](https://herdr.dev) plugin that watches all pan
   - Keeps a due send when Herdr is briefly unreachable and tries again on the next poll. If the request went out but no answer came back, it first checks whether the text already reached the pane.
   - Tracks panes by `terminal_id`, so scheduled actions follow panes moved across tabs or workspaces.
   - Deduplicates stale scrollback lines so old limit banners don't re-trigger in a loop.
-  - Exits cleanly as soon as its Herdr server stops or performs live handoff.
+  - Exits when its Herdr server stops or performs live handoff. The startup hook of the new server then starts a new watcher, and takes over from the old one if it is still running. A new watcher does not know what the old one sent, so it can answer a message that is still on the screen once more.
+  - Keeps trying, at growing intervals of up to 30 seconds (or the poll interval, if that is longer), while a running Herdr server does not answer.
 - **Zero dependencies**: Pure Python 3.11+ standard library. No build step.
 
 ## Install

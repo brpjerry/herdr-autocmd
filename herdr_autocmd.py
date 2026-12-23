@@ -59,7 +59,11 @@ def cmd_stop(args: argparse.Namespace) -> int:
 
 def cmd_restart(args: argparse.Namespace) -> int:
     paths = resolve_paths()
-    stop_watcher(paths)
+    _, stop_message = stop_watcher(paths)
+    still_running, _ = is_watcher_running(paths)
+    if still_running:
+        print(f"herdr-autocmd: not restarted: {stop_message}")
+        return 1
     started, pid, message = start_background_watcher(paths, ENTRYPOINT_PATH)
     print(f"herdr-autocmd: {message}")
     print(f"config: {paths.rules_path}")
