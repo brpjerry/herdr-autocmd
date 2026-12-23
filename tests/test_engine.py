@@ -1410,6 +1410,145 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(len(client.sent), i + 1)
             clock.advance(seconds=10)
 
+    @staticmethod
+    def _answers_to(
+        screens: list[str], *, send: str = "", lines: int = 25, seconds: int = 10
+    ) -> list[int]:
+        """Show one screen after another and count the answers sent after each."""
+        cfg = parse_config_text(
+            f"""
+            [[rules]]
+            id = "confirm"
+            substring = "Press Enter to continue"
+            timing = "immediate"
+            lines = {lines}
+            cooldown_seconds = 10
+            only_when_idle = false
+            send = "{send}"
+            send_mode = "pane_input"
+            """
+        )
+        clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        answers = []
+        for revision, screen in enumerate(screens):
+            client.set_pane(
+                pane_id="w1:p1",
+                terminal_id="t1",
+                text=screen,
+                agent=None,
+                agent_status="unknown",
+                revision=revision,
+            )
+            engine.tick()
+            answers.append(len(client.sent))
+            clock.advance(seconds=seconds)
+        return answers
+
+    # Bugs caught: 0, False positives: 0
+    def test_identical_prompts_are_each_answered_once_at_any_distance(self) -> None:
+        def numbered(prompt: int, line: int) -> str:
+            return f"step {prompt}, line {line}"
+
+        def always_the_same(prompt: int, line: int) -> str:
+            return "working"
+
+        for output, looks_between in (
+            (numbered, False),
+            (numbered, True),
+            # Without a look in between, nothing tells these prompts apart.
+            (always_the_same, True),
+        ):
+            for send in ("", "yes"):
+                for earlier_lines in (0, 40):
+                    for distance in range(1, 31):
+                        with self.subTest(
+                            output=output.__name__,
+                            looks_between=looks_between,
+                            send=send,
+                            earlier_lines=earlier_lines,
+                            distance=distance,
+                        ):
+                            text = [f"earlier line {i}" for i in range(earlier_lines)]
+                            screens, expected = [], []
+                            for prompt in range(12):
+                                text.append("Press Enter to continue")
+                                # The second look comes before the program reacts.
+                                screens += ["\n".join(text)] * 2
+                                expected += [prompt + 1] * 2
+                                if send:
+                                    text.append(f"> {send}")
+                                text += [output(prompt, line) for line in range(distance)]
+                                if looks_between:
+                                    screens.append("\n".join(text))
+                                    expected.append(prompt + 1)
+                            self.assertEqual(self._answers_to(screens, send=send), expected)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_prompt_that_stays_while_other_lines_change_is_answered_once(self) -> None:
+        prompt = "Press Enter to continue"
+        above = [f"line {i}" for i in range(30)]
+        with_older_prompts = [prompt if i % 7 == 5 else line for i, line in enumerate(above)]
+        for name, screen in {
+            "counter below": lambda i: above + [prompt, f"{i} s"],
+            "output below": lambda i: above + [prompt] + [f"output {n}" for n in range(3 * i)],
+            "hint below that comes and goes": lambda i: (
+                above + [prompt] + ["Press Ctrl-C to abort"] * (i % 2)
+            ),
+            "progress above": lambda i: above + [f"{i} %", prompt],
+            "progress above, short screen": lambda i: [f"{i} %", prompt],
+            "progress below older prompts": lambda i: with_older_prompts + [f"{i} %", prompt],
+            "clock at the top": lambda i: [f"9:{i:02} AM"] + above[:20] + [prompt],
+            "log above": lambda i: above + [f"error {n}" for n in range(5 * i)] + [prompt],
+            "progress below an older prompt with the same lines above": lambda i: (
+                above + ["---", "Ready", prompt] + above[:18] + [f"{i} %", "---", "Ready", prompt]
+            ),
+        }.items():
+            for send in ("", "r"):
+                with self.subTest(name, send=send):
+                    screens = ["\n".join(screen(i)) for i in range(8)]
+                    self.assertEqual(self._answers_to(screens, send=send), [1] * 8)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_prompt_pushed_up_by_output_that_goes_away_is_answered_once(self) -> None:
+        first = [f"line {i}" for i in range(30)] + ["Press Enter to continue"]
+        for pushed_by in range(1, 25):
+            with self.subTest(pushed_by=pushed_by):
+                pushed_up = first + [f"output {i}" for i in range(pushed_by)]
+                screens = ["\n".join(s) for s in (first, pushed_up, first)]
+                self.assertEqual(self._answers_to(screens, send="r"), [1, 1, 1])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_new_prompt_with_the_same_lines_above_it_is_answered(self) -> None:
+        heading = ["---", "Ready", "Press Enter to continue"]
+        first = [f"line {i}" for i in range(30)] + heading
+        for distance in range(1, 31):
+            with self.subTest(distance=distance):
+                in_between = first + [f"output {i}" for i in range(distance)]
+                screens = ["\n".join(s) for s in (first, in_between, in_between + heading)]
+                # This program does not show what was typed.
+                self.assertEqual(self._answers_to(screens, send="y"), [1, 1, 2])
+
+    # Bugs caught: 0, False positives: 0
+    def test_an_identical_prompt_during_the_cooldown_is_answered_once_it_ends(self) -> None:
+        prompt = "Press Enter to continue"
+        first = [f"line {i}" for i in range(30)] + [prompt]
+        second = first + [f"output {i}" for i in range(30)] + [prompt]
+        screens = ["\n".join(s) for s in (first, second, second, second, second)]
+        self.assertEqual(self._answers_to(screens, seconds=4), [1, 1, 1, 2, 2])
+
+    # Bugs caught: 0, False positives: 0
+    def test_an_answer_seen_below_a_prompt_marks_the_next_one_as_new(self) -> None:
+        # Only three lines are read, so there is little above the prompts to compare.
+        prompt = "Press Enter to continue"
+        screens = [
+            f"> yes\nstep 1\n{prompt}",
+            f"step 1\n{prompt}\n> yes",
+            f"> yes\nstep 2\n{prompt}",
+        ]
+        self.assertEqual(self._answers_to(screens, send="yes", lines=3), [1, 1, 2])
+
 
 if __name__ == "__main__":
     unittest.main()
