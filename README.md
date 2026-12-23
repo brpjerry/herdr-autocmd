@@ -14,6 +14,7 @@ A simple, dependency-free [Herdr](https://herdr.dev) plugin that watches all pan
 - **Safe by default**:
   - Uses `agent.prompt` for detected AI agents (honoring bracketed paste and never typing into `blocked` approval dialogs) and `pane.send_input` for raw shell panes.
   - Cancels a pending rule schedule automatically if you manually resume the pane (`working`) before the reset time. If the pane goes idle again before the reset and still shows the limit message, the send is put back: a background agent that finishes or fails also makes the pane `working` for a moment.
+  - Before a rule with an `agents` list sends, it checks that the pane still shows one of these agents. If the agent has exited or another one took its place, the send waits up to 10 minutes for it to come back and is then canceled, so `"continue"` does not end up in a shell.
   - Manual schedules survive activity and wait cleanly until the pane is no longer `working` or `blocked` (unless `--force` is passed).
   - Keeps a due send when Herdr is briefly unreachable and tries again on the next poll. If the request went out but no answer came back, it first checks whether the text already reached the pane.
   - Tracks panes by `terminal_id`, so scheduled actions follow panes moved across tabs or workspaces.
@@ -86,7 +87,7 @@ send_mode = "auto"
 | `id` | *(required)* | Unique rule identifier. |
 | `enabled` | `true` | Set `false` to disable without removing. |
 | `regex` / `substring` | *(one required)* | Pattern matched against the bottom `lines` of pane output. |
-| `agents` | `[]` | Optional list of agent names (e.g. `["claude"]`, `["codex"]`, `["gemini", "agy"]`). Empty matches all panes, including plain shells. |
+| `agents` | `[]` | Optional list of agent names (e.g. `["claude"]`, `["codex"]`, `["gemini", "agy"]`), checked when the text matches and again before sending. Empty matches all panes, including plain shells. |
 | `lines` | `25` | Number of bottom lines read from the pane. |
 | `source` | `"recent_unwrapped"` | Herdr read source: `recent_unwrapped`, `recent`, `visible`, or `detection`. |
 | `timing` | `"immediate"` | `"immediate"`, `"delay"`, or `"parse_reset"`. |

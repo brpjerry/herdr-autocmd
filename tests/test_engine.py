@@ -493,6 +493,143 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(engine.pending_actions(), [])
 
     # Bugs caught: 0, False positives: 0
+    def test_a_due_send_is_dropped_when_its_agent_does_not_come_back(self) -> None:
+        limit = "You've hit your limit · resets 5pm (America/Los_Angeles)"
+        for name, agent, status in (
+            ("exited", None, "unknown"),
+            ("replaced", "codex", "idle"),
+            ("replaced, at a dialog", "codex", "blocked"),
+        ):
+            with self.subTest(name):
+                clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
+                client = FakeHerdrClient()
+                engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+                client.set_pane(pane_id="w1:p1", terminal_id="t1", text=limit)
+                engine.tick()
+
+                client.set_pane(
+                    pane_id="w1:p1",
+                    terminal_id="t1",
+                    text=f"{limit}\n$ ",
+                    agent=agent,
+                    agent_status=status,
+                    revision=2,
+                )
+                clock.advance(hours=1, seconds=30)
+                engine.tick()
+                self.assertEqual(len(engine.pending_actions()), 1)
+                # The overdue action must not make the watcher poll faster than normal.
+                self.assertIsNone(engine.next_due_seconds())
+
+                clock.advance(minutes=9, seconds=59)
+                engine.tick()
+                self.assertEqual(len(engine.pending_actions()), 1)
+
+                clock.advance(seconds=1)
+                engine.tick()
+                self.assertEqual(engine.pending_actions(), [])
+                last_event = engine.recent_events()[-1]
+                self.assertEqual(last_event["kind"], "cancelled")
+                self.assertIn("instead of claude", last_event["detail"])
+
+                # An agent started later is not the one that was waiting for the reset.
+                client.set_pane(pane_id="w1:p1", terminal_id="t1", text=limit, revision=3)
+                clock.advance(minutes=1)
+                engine.tick()
+                self.assertEqual(client.sent, [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_due_send_waits_for_an_agent_that_is_not_detected_for_a_moment(self) -> None:
+        limit = "You've hit your limit · resets 5pm (America/Los_Angeles)"
+        clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+        client.set_pane(pane_id="w1:p1", terminal_id="t1", text=limit)
+        engine.tick()
+
+        clock.advance(hours=1, seconds=30)
+        client.set_pane(
+            pane_id="w1:p1", terminal_id="t1", text=limit, agent=None, agent_status="unknown"
+        )
+        engine.tick()
+        self.assertEqual(client.sent, [])
+
+        client.set_pane(pane_id="w1:p1", terminal_id="t1", text=limit)
+        for _ in range(3):
+            clock.advance(seconds=2)
+            engine.tick()
+        self.assertEqual(client.sent, [("agent.prompt", "w1:p1", "continue")])
+        self.assertEqual(engine.pending_actions(), [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_each_absence_of_the_agent_gets_the_full_wait(self) -> None:
+        # Missing twice for 7 minutes, and busy in between.
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "retry"
+            agents = ["claude"]
+            substring = "overloaded"
+            timing = "delay"
+            delay_seconds = 30
+            cancel_on_activity = false
+            send = "continue"
+            """
+        )
+        clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        for agent, status, minutes in (
+            ("claude", "idle", 1),
+            (None, "unknown", 7),
+            (None, "unknown", 0),
+            ("claude", "working", 7),
+            (None, "unknown", 7),
+            (None, "unknown", 0),
+            ("claude", "idle", 1),
+        ):
+            client.set_pane(
+                pane_id="w1:p1",
+                terminal_id="t1",
+                text="Error: overloaded",
+                agent=agent,
+                agent_status=status,
+            )
+            self.assertEqual(client.sent, [])
+            engine.tick()
+            clock.advance(minutes=minutes)
+        self.assertEqual(client.sent, [("agent.prompt", "w1:p1", "continue")])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_rule_for_any_pane_does_not_wait_for_an_agent(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "anywhere"
+            substring = "Retry later"
+            timing = "delay"
+            delay_seconds = 45
+            send = "continue"
+            """
+        )
+        clock = FakeClock(datetime(2026, 12, 6, 14, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        client.set_pane(pane_id="w1:p1", terminal_id="t1", text="Retry later")
+        engine.tick()
+        client.set_pane(
+            pane_id="w1:p1",
+            terminal_id="t1",
+            text="Retry later\n$ ",
+            agent=None,
+            agent_status="unknown",
+            revision=2,
+        )
+        clock.advance(seconds=45)
+        engine.tick()
+        self.assertEqual(client.sent, [("pane.send_input", "w1:p1", "continue")])
+
+    # Bugs caught: 0, False positives: 0
     def test_delayed_send_survives_one_connection_error(self) -> None:
         text = "You've hit your limit · resets 5pm (America/Los_Angeles)"
         for failing_call in ("prompt", "read before the prompt"):
