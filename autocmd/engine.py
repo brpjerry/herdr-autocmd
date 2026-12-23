@@ -9,11 +9,19 @@ import logging
 from typing import Any, Callable
 
 from .config import Config, Rule
-from .herdr_client import HerdrApiError, HerdrClientProtocol, PaneSnapshot
+from .herdr_client import (
+    HerdrApiError,
+    HerdrClientProtocol,
+    HerdrConnectionError,
+    PaneSnapshot,
+)
 from .schedules import ManualSchedule
 from .time_parser import format_local_datetime, parse_reset_time
 
 logger = logging.getLogger("herdr_autocmd")
+
+# How long typed text gets to show up in a pane before an unanswered send is judged.
+UNANSWERED_SEND_RECHECK_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -23,6 +31,14 @@ class MatchResult:
     match_start: int
     match_end: int
     match_count: int
+
+
+@dataclass
+class UnansweredSend:
+    """A send that went out but got no answer, so Herdr may or may not have typed it."""
+
+    text_before: str | None
+    recheck_at: datetime | None = None
 
 
 @dataclass
@@ -43,7 +59,13 @@ class ScheduledAction:
     manual_schedule_id: str | None = None
     press_enter: bool = True
     target_label: str | None = None
+    # Why an overdue action is still waiting: "working", "blocked", "unreachable", or
+    # "unconfirmed" while an earlier send to the same pane is being checked.
     deferred_status: str | None = None
+    # True for a send that is due at once with only_when_idle = false: a retry, like the
+    # first try, goes out whatever the pane is doing.
+    any_status: bool = False
+    unanswered: UnansweredSend | None = None
 
 
 @dataclass
@@ -314,11 +336,18 @@ class AutocmdEngine:
             return
 
         for pane in panes:
+            if self._awaits_confirmation(pane.terminal_id):
+                continue
             sig = (pane.revision, pane.agent_status, pane.agent)
             if self._last_pane_signature.get(pane.terminal_id) == sig:
                 continue
             self._last_pane_signature[pane.terminal_id] = sig
-            self._scan_pane(pane, enabled_rules, current)
+            try:
+                self._scan_pane(pane, enabled_rules, current)
+            except HerdrConnectionError:
+                # The scan was cut short, so the pane needs another look.
+                self._last_pane_signature.pop(pane.terminal_id, None)
+                raise
 
     def _reconcile_panes(self, panes_by_term: dict[str, PaneSnapshot]) -> None:
         live_terms = set(panes_by_term.keys())
@@ -366,13 +395,35 @@ class AutocmdEngine:
     def _process_pending(
         self, panes_by_term: dict[str, PaneSnapshot], current: datetime
     ) -> None:
-        for key, action in list(self._pending.items()):
+        # Settle unanswered sends first, then go by due time, so that commands that had to wait
+        # for one keep their order.
+        in_order = sorted(
+            self._pending.items(), key=lambda item: (item[1].unanswered is None, item[1].due_at)
+        )
+        for key, action in in_order:
             pane = panes_by_term.get(action.terminal_id)
             if pane is None:
                 self._pending.pop(key, None)
                 continue
 
-            if action.cancel_on_activity and pane.agent_status == "working":
+            if action.unanswered is not None:
+                reached = self._unanswered_send_reached_pane(pane, action, current)
+                if reached is None:
+                    continue
+                if reached:
+                    self._pending.pop(key, None)
+                    self._finish_manual_schedule(action.manual_schedule_id)
+                    self._mark_sent(
+                        pane, action, current, "without an answer from Herdr", confirmed=False
+                    )
+                    continue
+                action.unanswered = None
+
+            if (
+                action.cancel_on_activity
+                and not action.any_status
+                and pane.agent_status == "working"
+            ):
                 self._pending.pop(key, None)
                 self._record_event(
                     "cancelled",
@@ -383,6 +434,10 @@ class AutocmdEngine:
                 continue
 
             if current < action.due_at:
+                continue
+
+            if self._awaits_confirmation(action.terminal_id):
+                action.deferred_status = "unconfirmed"
                 continue
 
             if action.manual_schedule_id is not None:
@@ -405,7 +460,7 @@ class AutocmdEngine:
                 action.deferred_status = "working"
                 continue
 
-            if pane.agent_status == "blocked":
+            if pane.agent_status == "blocked" and not action.any_status:
                 self._pending.pop(key, None)
                 self._record_event(
                     "skipped",
@@ -415,8 +470,72 @@ class AutocmdEngine:
                 )
                 continue
 
-            self._pending.pop(key, None)
             self._execute_action(pane, action, current)
+
+    def _awaits_confirmation(self, terminal_id: str) -> bool:
+        """Whether a send to this terminal is unanswered. Typing more now would spoil the check."""
+        return any(
+            a.unanswered is not None and a.terminal_id == terminal_id
+            for a in self._pending.values()
+        )
+
+    def _rule_for(self, action: ScheduledAction) -> Rule | None:
+        return next((r for r in self.config.rules if r.id == action.rule_id), None)
+
+    def _read_action_pane(self, pane: PaneSnapshot, action: ScheduledAction) -> str | None:
+        """Read the text an action's rule looks at, or None if Herdr refuses the read."""
+        rule = self._rule_for(action)
+        source = rule.source if rule else self.config.default_source
+        lines = rule.lines if rule else self.config.default_lines
+        try:
+            return self.client.read_pane(pane.pane_id, source, lines).text
+        except HerdrApiError as exc:
+            logger.debug("pane.read failed for %s (%s): %s", pane.pane_id, action.rule_id, exc)
+            return None
+
+    def _unanswered_send_reached_pane(
+        self, pane: PaneSnapshot, action: ScheduledAction, current: datetime
+    ) -> bool | None:
+        """Decide whether an unanswered send was typed. None means it is too early to tell."""
+        unanswered = action.unanswered
+        assert unanswered is not None
+
+        # The send only went out because the pane was not working, so now it was picked up.
+        waited_for_idle = action.only_when_idle or action.cancel_on_activity
+        if pane.agent_status == "working" and waited_for_idle and not action.any_status:
+            return True
+
+        if unanswered.recheck_at is None:
+            unanswered.recheck_at = current + timedelta(seconds=UNANSWERED_SEND_RECHECK_SECONDS)
+        if current < unanswered.recheck_at:
+            return None
+
+        before = unanswered.text_before
+        after = self._read_action_pane(pane, action)
+        if before is None or after is None:
+            return True  # Nothing to compare, so don't risk typing it twice.
+        if after == before:
+            return False
+        rule = self._rule_for(action)
+        if rule is None or not action.send.strip():
+            return True
+
+        # Something else, such as a clock, may have changed the screen. Repeat a rule's text
+        # only if its message is still there and the text did not appear.
+        message = find_rule_match(rule, after)
+        if message is None or message.snippet != action.matched_snippet:
+            return True
+        old_message = find_rule_match(rule, before)
+        old_end = old_message.match_end if old_message else len(before)
+
+        def typed_in(text: str) -> int:
+            return " ".join(text.split()).count(" ".join(action.send.split()))
+
+        # The total can stay the same when an older copy scrolled out, so also count below the
+        # message.
+        return typed_in(after) > typed_in(before) or (
+            typed_in(after[message.match_end :]) > typed_in(before[old_end:])
+        )
 
     def _scan_pane(
         self, pane: PaneSnapshot, enabled_rules: list[Rule], current: datetime
@@ -503,12 +622,14 @@ class AutocmdEngine:
                 only_when_idle=rule.only_when_idle,
                 cooldown_seconds=rule.cooldown_seconds,
                 has_agent_filter=bool(rule.agents),
+                any_status=due_at <= current and not rule.only_when_idle,
             )
 
+            # Pending until the send went through, so a connection error leaves it queued.
+            self._pending[key] = action
             if due_at <= current:
                 self._execute_action(pane, action, current)
             else:
-                self._pending[key] = action
                 due_str = format_local_datetime(due_at)
                 detail = f"scheduled {rule.send!r} for {due_str} ({reason})"
                 self._record_event(
@@ -556,14 +677,34 @@ class AutocmdEngine:
     def _execute_action(
         self, pane: PaneSnapshot, action: ScheduledAction, current: datetime
     ) -> bool:
-        """Execute a scheduled action. Returns False only if deferred for retry."""
+        """Execute a scheduled action. Returns False only if deferred for retry.
+
+        Raises HerdrConnectionError after marking the action for a retry, and leaves it pending.
+        Once Herdr answered, a rule's action is no longer pending. The caller removes manual ones.
+        """
         state: RulePaneState | None = None
         if action.manual_schedule_id is None:
             key = (action.terminal_id, action.rule_id)
             state = self._rule_state.setdefault(key, RulePaneState())
 
+        text_before: str | None = None
+        send_started = False
         try:
+            text_before = self._read_action_pane(pane, action)
+            send_started = True
             used_method = self._send_to_pane(pane, action)
+        except HerdrConnectionError as exc:
+            if send_started and exc.request_sent:
+                action.unanswered = UnansweredSend(text_before)
+            if action.deferred_status != "unreachable":
+                action.deferred_status = "unreachable"
+                self._record_event(
+                    "waiting",
+                    rule_id=action.rule_id,
+                    pane_id=pane.pane_id,
+                    detail=f"could not confirm sending {action.send!r}; trying again: {exc}",
+                )
+            raise
         except HerdrApiError as exc:
             if (
                 action.manual_schedule_id is not None
@@ -586,10 +727,28 @@ class AutocmdEngine:
                 detail=f"failed to send {action.send!r}: {exc}",
             )
             if state is not None:
+                self._pending.pop(key, None)
                 state.cooldown_until = current + timedelta(seconds=action.cooldown_seconds)
             return True
 
         if state is not None:
+            # Before anything that could fail, or the text would be sent again.
+            self._pending.pop(key, None)
+        self._mark_sent(pane, action, current, f"via {used_method}")
+        return True
+
+    def _mark_sent(
+        self,
+        pane: PaneSnapshot,
+        action: ScheduledAction,
+        current: datetime,
+        how: str,
+        *,
+        confirmed: bool = True,
+    ) -> None:
+        if action.manual_schedule_id is None:
+            key = (action.terminal_id, action.rule_id)
+            state = self._rule_state.setdefault(key, RulePaneState())
             state.last_fired_at = current
             state.last_sent_text = action.send
             state.cooldown_until = current + timedelta(seconds=action.cooldown_seconds)
@@ -597,13 +756,13 @@ class AutocmdEngine:
             "sent",
             rule_id=action.rule_id,
             pane_id=pane.pane_id,
-            detail=f"sent {action.send!r} via {used_method}",
+            detail=f"sent {action.send!r} {how}",
         )
         self._notify(
             f"Autocmd sent ({action.rule_id})",
-            f"Sent {action.send!r} to {pane.pane_id}",
+            f"Sent {action.send!r} to {pane.pane_id}"
+            + ("" if confirmed else ", but Herdr did not confirm it. Check the pane."),
         )
-        return True
 
     def _send_to_pane(self, pane: PaneSnapshot, action: ScheduledAction) -> str:
         if not action.press_enter:

@@ -15,6 +15,7 @@ A simple, dependency-free [Herdr](https://herdr.dev) plugin that watches all pan
   - Uses `agent.prompt` for detected AI agents (honoring bracketed paste and never typing into `blocked` approval dialogs) and `pane.send_input` for raw shell panes.
   - Cancels a pending rule schedule automatically if you manually resume the pane (`working`) before the reset time.
   - Manual schedules survive activity and wait cleanly until the pane is no longer `working` or `blocked` (unless `--force` is passed).
+  - Keeps a due send when Herdr is briefly unreachable and tries again on the next poll. If the request went out but no answer came back, it first checks whether the text already reached the pane.
   - Tracks panes by `terminal_id`, so scheduled actions follow panes moved across tabs or workspaces.
   - Deduplicates stale scrollback lines so old limit banners don't re-trigger in a loop.
   - Exits cleanly as soon as its Herdr server stops or performs live handoff.
