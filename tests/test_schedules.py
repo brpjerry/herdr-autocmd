@@ -268,11 +268,12 @@ class ScheduleFeatureTests(unittest.TestCase):
 
     # Bugs caught: 0, False positives: 0
     def test_a_schedule_is_canceled_when_its_pane_shows_something_else(self) -> None:
-        for name, made_for, terminal_id, shown in (
-            ("only a shell after a restart", "claude", "t2", None),
-            ("agent exited", "claude", "t1", None),
-            ("another agent", "claude", "t1", "codex"),
-            ("agent in a shell pane", "", "t1", "claude"),
+        for name, made_for, terminal_id, shown, status in (
+            ("only a shell after a restart", "claude", "t2", None, "unknown"),
+            ("agent exited", "claude", "t1", None, "unknown"),
+            ("another agent", "claude", "t1", "codex", "idle"),
+            ("another agent that is busy", "claude", "t1", "codex", "working"),
+            ("agent in a shell pane", "", "t1", "claude", "idle"),
         ):
             with self.subTest(name):
                 clock, sched = self._due_schedule(made_for)
@@ -284,7 +285,13 @@ class ScheduleFeatureTests(unittest.TestCase):
                     now_fn=clock,
                     on_manual_schedule_done=done.append,
                 )
-                client.set_pane(pane_id="w1:p1", terminal_id=terminal_id, text="", agent=shown)
+                client.set_pane(
+                    pane_id="w1:p1",
+                    terminal_id=terminal_id,
+                    text="",
+                    agent=shown,
+                    agent_status=status,
+                )
                 engine.sync_manual_schedules([sched])
                 engine.tick()
                 self.assertEqual(done, [])
@@ -295,6 +302,22 @@ class ScheduleFeatureTests(unittest.TestCase):
                 self.assertEqual(engine.pending_actions(), [])
                 self.assertEqual(len(client.notifications), 1)
                 self.assertIn("Check the build", str(client.notifications[0][1]))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_schedule_for_an_agent_that_exits_at_the_last_moment_is_not_typed(self) -> None:
+        for made_for, expected in (
+            ("claude", []),
+            (None, [("pane.send_input", "w1:p1", "Check the build")]),
+        ):
+            with self.subTest(made_for=made_for):
+                clock, sched = self._due_schedule(made_for)
+                client = FakeHerdrClient()
+                engine = AutocmdEngine(parse_config_text("rules = []\n"), client, now_fn=clock)
+                client.set_pane(pane_id="w1:p1", terminal_id="t1", text="", agent="claude")
+                client.prompt_error = HerdrApiError("not_found", "no such agent")
+                engine.sync_manual_schedules([sched])
+                engine.tick()
+                self.assertEqual(client.sent, expected)
 
     # Bugs caught: 0, False positives: 0
     def test_a_restored_agent_gets_time_to_start(self) -> None:

@@ -288,7 +288,7 @@ class AutocmdEngine:
                 cancel_on_activity=False,
                 only_when_idle=sched.only_when_idle,
                 cooldown_seconds=0.0,
-                has_agent_filter=False,
+                has_agent_filter=bool(sched.agent_kind),
                 manual_schedule_id=sched.id,
                 press_enter=sched.press_enter,
                 target_label=sched.target_label,
