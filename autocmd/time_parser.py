@@ -161,7 +161,13 @@ def format_local_datetime(dt: datetime) -> str:
     return f"{month} {local_dt.day}, {local_dt.year} {hour}:{local_dt.minute:02d}:{local_dt.second:02d} {ampm}"
 
 
-def _resolve_timezone(iana: str | None, abbrev: str | None, default_tz: tzinfo) -> tzinfo:
+def _resolve_timezone(
+    iana: str | None, abbrev: str | None, default_tz: tzinfo, *, strict: bool = False
+) -> tzinfo:
+    """Find a named timezone, or use default_tz if there is no such timezone.
+
+    With strict, a name that cannot belong to a timezone, such as a path, is a ValueError.
+    """
     if iana:
         cleaned = iana.strip()
         upper = cleaned.upper()
@@ -171,6 +177,9 @@ def _resolve_timezone(iana: str | None, abbrev: str | None, default_tz: tzinfo) 
             return ZoneInfo(cleaned)
         except ZoneInfoNotFoundError:
             pass
+        except (ValueError, OSError) as exc:
+            if strict:
+                raise ValueError(f"{cleaned!r} is not a timezone") from exc
     if abbrev:
         upper = abbrev.strip().upper()
         if upper in TZ_ABBREV_OFFSETS:
@@ -400,7 +409,7 @@ def _parse_schedule_at(at: str, current: datetime) -> ParsedReset:
         )
         if clock is not None:
             tz = _resolve_timezone(
-                day_match.group("iana"), day_match.group("abbrev"), local_tz
+                day_match.group("iana"), day_match.group("abbrev"), local_tz, strict=True
             )
             now_in_tz = current.astimezone(tz)
             day_offset = 1 if day_match.group("day_kw").lower() == "tomorrow" else 0
@@ -426,7 +435,7 @@ def _parse_schedule_at(at: str, current: datetime) -> ParsedReset:
             month = MONTH_MAP[date_match.group("month").lower()]
             day = int(date_match.group("day"))
             tz = _resolve_timezone(
-                date_match.group("iana"), date_match.group("abbrev"), local_tz
+                date_match.group("iana"), date_match.group("abbrev"), local_tz, strict=True
             )
             now_in_tz = current.astimezone(tz)
             explicit_year = date_match.group("year")
@@ -468,7 +477,7 @@ def _parse_schedule_at(at: str, current: datetime) -> ParsedReset:
         )
         if clock is not None:
             tz = _resolve_timezone(
-                clock_match.group("iana"), clock_match.group("abbrev"), local_tz
+                clock_match.group("iana"), clock_match.group("abbrev"), local_tz, strict=True
             )
             now_in_tz = current.astimezone(tz)
             today = now_in_tz.date()

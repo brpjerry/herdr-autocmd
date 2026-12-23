@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import unittest
 from zoneinfo import ZoneInfo
 
-from autocmd.time_parser import format_local_datetime, parse_reset_time
+from autocmd.time_parser import format_local_datetime, parse_reset_time, parse_schedule_time
 
 LA_TZ = ZoneInfo("America/Los_Angeles")
 
@@ -121,6 +121,27 @@ class TimeParserTests(unittest.TestCase):
         assert parsed is not None
         expected = datetime(2026, 12, 6, 22, 30, 0, tzinfo=timezone.utc).astimezone(LA_TZ)
         self.assertEqual(parsed.target_time, expected)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_name_that_is_not_a_timezone_means_local_time(self) -> None:
+        now = datetime(2026, 12, 6, 14, 0, 0, tzinfo=LA_TZ)
+        expected = datetime(2026, 12, 6, 17, 0, 0, tzinfo=LA_TZ)
+        for name in ("Foo/Bar", "/tmp", "..", "America/", "America", "zone.tab"):
+            for when in ("5pm", "Dec 6, 5pm"):
+                with self.subTest(name=name, when=when):
+                    parsed = parse_reset_time(f"resets {when} ({name})", now=now)
+                    self.assertIsNotNone(parsed)
+                    assert parsed is not None
+                    self.assertEqual(parsed.target_time, expected)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_typed_schedule_time_rejects_an_impossible_timezone(self) -> None:
+        now = datetime(2026, 12, 6, 14, 0, 0, tzinfo=LA_TZ)
+        for name in ("/tmp", "..", "America/"):
+            for when in ("5pm", "tomorrow 9am", "Dec 9, 5pm"):
+                with self.subTest(name=name, when=when):
+                    with self.assertRaisesRegex(ValueError, "is not a timezone"):
+                        parse_schedule_time(at=f"{when} ({name})", now=now)
 
     # Bugs caught: 0, False positives: 0
     def test_unparseable_text_returns_none(self) -> None:
