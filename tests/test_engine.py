@@ -770,6 +770,33 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(engine.pending_actions(), [])
 
     # Bugs caught: 0, False positives: 0
+    def test_a_letter_inside_another_word_does_not_confirm_an_unanswered_send(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "retry"
+            substring = "Hit the key"
+            timing = "immediate"
+            send = "r"
+            """
+        )
+        for typed, expected in ((True, 0), (False, 1)):
+            with self.subTest(typed=typed):
+                clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+                client = FakeHerdrClient()
+                engine = AutocmdEngine(cfg, client, now_fn=clock)
+                client.set_pane(pane_id="w1:p1", terminal_id="t1", text="Hit the key")
+                client.connection_error_once = HerdrConnectionError("timed out", request_sent=True)
+                client.text_typed = typed
+                with self.assertRaises(HerdrConnectionError):
+                    engine.tick()
+                client.pane_text["w1:p1"] = "error\n" + client.pane_text["w1:p1"]
+                for _ in range(3):
+                    clock.advance(seconds=2)
+                    engine.tick()
+                self.assertEqual(len(client.sent), expected)
+
+    # Bugs caught: 0, False positives: 0
     def test_manual_schedule_without_an_answer_is_never_typed_twice(self) -> None:
         for typed, expected in ((True, 0), (False, 1)):
             with self.subTest(typed=typed):
@@ -1494,7 +1521,11 @@ class EngineTests(unittest.TestCase):
             "counter below": lambda i: above + [prompt, f"{i} s"],
             "output below": lambda i: above + [prompt] + [f"output {n}" for n in range(3 * i)],
             "hint below that comes and goes": lambda i: (
-                above + [prompt] + ["Press Ctrl-C to abort"] * (i % 2)
+                above + [prompt] + ["Press r to retry"] * (i % 2)
+            ),
+            "several fields above": lambda i: (
+                ["Job", f"{i} %", "Elapsed", f"{i} s", "Left", f"{9 - i} s"]
+                + ["Speed", f"{i} MB/s", "Ready", prompt]
             ),
             "progress above": lambda i: above + [f"{i} %", prompt],
             "progress above, short screen": lambda i: [f"{i} %", prompt],
@@ -1513,22 +1544,29 @@ class EngineTests(unittest.TestCase):
     # Bugs caught: 0, False positives: 0
     def test_a_prompt_pushed_up_by_output_that_goes_away_is_answered_once(self) -> None:
         first = [f"line {i}" for i in range(30)] + ["Press Enter to continue"]
-        for pushed_by in range(1, 25):
-            with self.subTest(pushed_by=pushed_by):
-                pushed_up = first + [f"output {i}" for i in range(pushed_by)]
-                screens = ["\n".join(s) for s in (first, pushed_up, first)]
-                self.assertEqual(self._answers_to(screens, send="r"), [1, 1, 1])
+        for send in ("", "r"):
+            for pushed_by in range(1, 25):
+                with self.subTest(send=send, pushed_by=pushed_by):
+                    pushed_up = first + [f"output {i}" for i in range(pushed_by)]
+                    screens = ["\n".join(s) for s in (first, pushed_up, first)]
+                    self.assertEqual(self._answers_to(screens, send=send), [1, 1, 1])
 
     # Bugs caught: 0, False positives: 0
     def test_a_new_prompt_with_the_same_lines_above_it_is_answered(self) -> None:
-        heading = ["---", "Ready", "Press Enter to continue"]
-        first = [f"line {i}" for i in range(30)] + heading
-        for distance in range(1, 31):
-            with self.subTest(distance=distance):
-                in_between = first + [f"output {i}" for i in range(distance)]
-                screens = ["\n".join(s) for s in (first, in_between, in_between + heading)]
-                # This program does not show what was typed.
-                self.assertEqual(self._answers_to(screens, send="y"), [1, 1, 2])
+        above = [f"line {i}" for i in range(30)]
+        for heading in (["---", "Ready"], ["---", "Options", "a) one", "b) two", "Ready"]):
+            for distance in range(1, 31):
+                with self.subTest(heading=heading, distance=distance):
+                    first = above + heading + ["Press Enter to continue"]
+                    in_between = first + [f"output {i}" for i in range(distance)]
+                    second = in_between + heading + ["Press Enter to continue"]
+                    # This program does not show what was typed.
+                    for shown, expected in (
+                        ([first, second], [1, 2]),
+                        ([first, in_between, second], [1, 1, 2]),
+                    ):
+                        screens = ["\n".join(lines) for lines in shown]
+                        self.assertEqual(self._answers_to(screens, send="y"), expected)
 
     # Bugs caught: 0, False positives: 0
     def test_an_identical_prompt_during_the_cooldown_is_answered_once_it_ends(self) -> None:
