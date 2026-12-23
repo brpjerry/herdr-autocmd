@@ -232,6 +232,100 @@ class ScheduleFeatureTests(unittest.TestCase):
         self.assertEqual(consumed, ["sched-wake"])
         self.assertEqual(engine.pending_actions(), [])
 
+    def _due_schedule(self, agent_kind: str | None) -> tuple[FakeClock, ManualSchedule]:
+        """A schedule for w1:p1 that is due now, made while the pane showed agent_kind."""
+        clock = FakeClock(datetime(2026, 12, 6, 10, 0, 0, tzinfo=LA_TZ))
+        return clock, ManualSchedule(
+            id="sched-1",
+            pane_id="w1:p1",
+            terminal_id="t1",
+            send="Check the build",
+            send_mode="auto",
+            due_at=clock(),
+            created_at=clock() - timedelta(hours=1),
+            agent_kind=agent_kind,
+        )
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_schedule_reaches_what_it_was_made_for(self) -> None:
+        restored = "t2"  # Herdr restores panes under their old ID, in new terminals.
+        for name, made_for, terminal_id, shown, method in (
+            ("same agent after a restart", "claude", restored, "claude", "agent.prompt"),
+            ("shell", "", "t1", None, "pane.send_input"),
+            ("shell after a restart", "", restored, None, "pane.send_input"),
+            ("not known what for", None, restored, None, "pane.send_input"),
+        ):
+            with self.subTest(name):
+                clock, sched = self._due_schedule(made_for)
+                client = FakeHerdrClient()
+                engine = AutocmdEngine(parse_config_text("rules = []\n"), client, now_fn=clock)
+                client.set_pane(
+                    pane_id="w1:p1", terminal_id=terminal_id, text="", agent=shown
+                )
+                engine.sync_manual_schedules([sched])
+                engine.tick()
+                self.assertEqual(client.sent, [(method, "w1:p1", "Check the build")])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_schedule_is_canceled_when_its_pane_shows_something_else(self) -> None:
+        for name, made_for, terminal_id, shown in (
+            ("only a shell after a restart", "claude", "t2", None),
+            ("agent exited", "claude", "t1", None),
+            ("another agent", "claude", "t1", "codex"),
+            ("agent in a shell pane", "", "t1", "claude"),
+        ):
+            with self.subTest(name):
+                clock, sched = self._due_schedule(made_for)
+                client = FakeHerdrClient()
+                done: list[str] = []
+                engine = AutocmdEngine(
+                    parse_config_text("rules = []\n"),
+                    client,
+                    now_fn=clock,
+                    on_manual_schedule_done=done.append,
+                )
+                client.set_pane(pane_id="w1:p1", terminal_id=terminal_id, text="", agent=shown)
+                engine.sync_manual_schedules([sched])
+                engine.tick()
+                self.assertEqual(done, [])
+                clock.advance(minutes=10)
+                engine.tick()
+                self.assertEqual(client.sent, [])
+                self.assertEqual(done, ["sched-1"])
+                self.assertEqual(engine.pending_actions(), [])
+                self.assertEqual(len(client.notifications), 1)
+                self.assertIn("Check the build", str(client.notifications[0][1]))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_restored_agent_gets_time_to_start(self) -> None:
+        clock, sched = self._due_schedule("claude")
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(parse_config_text("rules = []\n"), client, now_fn=clock)
+        engine.sync_manual_schedules([sched])
+        client.set_pane(pane_id="w1:p1", terminal_id="t2", text="$", agent=None)
+        engine.tick()
+        clock.advance(minutes=2)
+        client.set_pane(pane_id="w1:p1", terminal_id="t2", text=">", agent="claude")
+        for _ in range(3):
+            engine.tick()
+            clock.advance(seconds=2)
+        self.assertEqual(client.sent, [("agent.prompt", "w1:p1", "Check the build")])
+
+    # Bugs caught: 0, False positives: 0
+    def test_schedule_store_tells_a_shell_from_an_unknown_pane(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path, lock_path = Path(tmp) / "schedules.json", Path(tmp) / "schedules.lock"
+            for agent_kind in ("claude", "", None):
+                with self.subTest(agent_kind=agent_kind):
+                    add_schedule(path, lock_path, self._due_schedule(agent_kind)[1])
+                    self.assertEqual(load_schedules(path, lock_path)[0].agent_kind, agent_kind)
+
+            # Files from before this was stored.
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            del stored["schedules"][0]["agent_kind"]
+            path.write_text(json.dumps(stored), encoding="utf-8")
+            self.assertIsNone(load_schedules(path, lock_path)[0].agent_kind)
+
     # Bugs caught: 0, False positives: 0
     def test_daemon_hot_loads_manual_schedule_fires_and_removes_from_disk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -703,6 +797,7 @@ class ScheduleFeatureTests(unittest.TestCase):
                 self.assertEqual(data["schedule"]["pane_id"], "w1:p2")
                 self.assertEqual(data["schedule"]["terminal_id"], "term_rev")
                 self.assertEqual(data["schedule"]["target_label"], "reviewer")
+                self.assertEqual(data["schedule"]["agent_kind"], "codex")
                 self.assertTrue(data["watcher_running"])
                 self.assertTrue(data["watcher_started"])
                 self.assertTrue(is_watcher_running(paths)[0])
@@ -742,6 +837,7 @@ class ScheduleFeatureTests(unittest.TestCase):
                 self.assertEqual(rc, 0, err)
                 data3 = json.loads(out)
                 self.assertFalse(data3["schedule"]["press_enter"])
+                self.assertEqual(data3["schedule"]["agent_kind"], "")
                 self.assertEqual(data3["schedule"]["send"], "echo hi")
 
                 # 4. Filter schedules by agent name.
@@ -802,6 +898,23 @@ class ScheduleFeatureTests(unittest.TestCase):
             finally:
                 stop_watcher(paths)
                 server.close()
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_schedule_made_without_herdr_does_not_claim_to_know_the_pane(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "HERDR_PLUGIN_ROOT": str(REPO_ROOT),
+                "HERDR_PLUGIN_CONFIG_DIR": str(Path(tmp) / "cfg"),
+                "HERDR_PLUGIN_STATE_DIR": str(Path(tmp) / "state"),
+                "HERDR_SOCKET_PATH": str(Path(tmp) / "nobody-listens.sock"),
+            }
+            out = io.StringIO()
+            with patch.dict(os.environ, env), redirect_stdout(out):
+                code = herdr_autocmd.main(
+                    ["schedule", "--in", "30m", "--pane", "w1:p1", "--json", "later"]
+                )
+            self.assertEqual(code, 0)
+            self.assertIsNone(json.loads(out.getvalue())["schedule"]["agent_kind"])
 
     # Bugs caught: 0, False positives: 0
     def test_tui_controller_and_plugin_manifest(self) -> None:
@@ -911,6 +1024,7 @@ class ScheduleFeatureTests(unittest.TestCase):
                 )
                 self.assertEqual(len(ctrl.schedules), 1)
                 self.assertIn("@builder", format_schedule_row(sched))
+                self.assertEqual(ctrl.schedules[0].agent_kind, "claude")
 
                 removed = ctrl.cancel_schedule(sched.id)
                 self.assertIsNotNone(removed)

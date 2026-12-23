@@ -70,7 +70,9 @@ class ScheduledAction:
     # Why an overdue action is still waiting: "working", "blocked", "unreachable", "agent gone",
     # "error", or "unconfirmed" while an earlier send to the same pane is being checked.
     deferred_status: str | None = None
-    # Since when a due send finds its pane without the agent it is meant for.
+    # What a manual schedule's pane showed when it was made (see ManualSchedule).
+    agent_kind: str | None = None
+    # Since when a due send finds its pane without the agent, or the shell, it is meant for.
     agent_gone_since: datetime | None = None
     # True for a send that is due at once with only_when_idle = false: a retry, like the
     # first try, goes out whatever the pane is doing.
@@ -290,6 +292,7 @@ class AutocmdEngine:
                 manual_schedule_id=sched.id,
                 press_enter=sched.press_enter,
                 target_label=sched.target_label,
+                agent_kind=sched.agent_kind,
             )
             self._record_event(
                 "scheduled",
@@ -505,6 +508,9 @@ class AutocmdEngine:
             action.deferred_status = "unconfirmed"
             return
 
+        if self._waits_for_agent(pane, action, current):
+            return
+
         if action.manual_schedule_id is not None:
             if action.only_when_idle and pane.agent_status in ("working", "blocked"):
                 if action.deferred_status != pane.agent_status:
@@ -519,9 +525,6 @@ class AutocmdEngine:
             if self._execute_action(pane, action, current):
                 self._pending.pop(key, None)
                 self._finish_manual_schedule(action.manual_schedule_id)
-            return
-
-        if self._waits_for_agent(pane, action, current):
             return
 
         if action.only_when_idle and pane.agent_status == "working":
@@ -543,18 +546,24 @@ class AutocmdEngine:
     def _waits_for_agent(
         self, pane: PaneSnapshot, action: ScheduledAction, current: datetime
     ) -> bool:
-        """Hold a due send while its pane does not show the agent its rule is for.
+        """Hold a due send while its pane does not show the agent, or the shell, it is meant for.
 
-        Cancels the send if the agent stays away: the text would go to a shell, to another
-        program or to another agent.
+        Cancels the send if that does not change: the text would go to a shell, to another
+        program or to another agent. After a restart of Herdr, the wait gives the agents in the
+        restored panes time to start.
         """
-        rule = self._rule_for(action)
-        if rule is None or rule.matches_agent(pane.agent, pane.display_agent):
+        if action.manual_schedule_id is not None:
+            expected = action.agent_kind
+            matches = expected is None or pane.agent_kind == expected
+        else:
+            rule = self._rule_for(action)
+            expected = "/".join(rule.agents) if rule else ""
+            matches = rule is None or rule.matches_agent(pane.agent, pane.display_agent)
+        if matches:
             action.agent_gone_since = None
             return False
 
-        expected = "/".join(rule.agents)
-        found = pane.agent or pane.display_agent or "no agent"
+        instead = f"{pane.agent_kind or 'no agent'} instead of {expected or 'a shell'}"
         if action.agent_gone_since is None:
             action.agent_gone_since = current
             action.deferred_status = "agent gone"
@@ -562,19 +571,25 @@ class AutocmdEngine:
                 "waiting",
                 rule_id=action.rule_id,
                 pane_id=pane.pane_id,
-                detail=f"pane shows {found} instead of {expected}; waiting for the agent to return",
+                detail=f"pane shows {instead}; waiting for that to change before sending",
             )
         elif current >= action.agent_gone_since + timedelta(seconds=AGENT_RETURN_SECONDS):
             self._pending.pop((action.terminal_id, action.rule_id), None)
+            self._finish_manual_schedule(action.manual_schedule_id)
             self._record_event(
                 "cancelled",
                 rule_id=action.rule_id,
                 pane_id=pane.pane_id,
                 detail=(
-                    f"pane showed {found} instead of {expected} for "
-                    f"{AGENT_RETURN_SECONDS / 60:g} minutes; {action.send!r} was not sent"
+                    f"pane showed {instead} for {AGENT_RETURN_SECONDS / 60:g} minutes; "
+                    f"{action.send!r} was not sent"
                 ),
             )
+            if action.manual_schedule_id is not None:
+                self._notify(
+                    f"Autocmd canceled ({action.rule_id})",
+                    f"{pane.pane_id} shows {instead}. Not sent: {action.send!r}",
+                )
         return True
 
     def _awaits_confirmation(self, terminal_id: str) -> bool:
