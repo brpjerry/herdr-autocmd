@@ -222,12 +222,14 @@ def _is_another_prompt(before: list[str], now: list[str], lines_gone: int) -> bo
         """Single lines such as "OK" repeat by chance, three in a row hardly do."""
         return set(zip(lines, lines[1:], lines[2:]))
 
-    # If lines were added or removed right above a waiting prompt, the nearest ones only moved.
-    # Those further up say less, because they can belong to older prompts.
-    return not (
-        groups_of_three(old[:6]) & groups_of_three(new)
-        or groups_of_three(new[:6]) & groups_of_three(old)
-    )
+    # If lines were added or removed right above a waiting prompt, the others only moved.
+    shared = groups_of_three(old) & groups_of_three(new)
+    old_near, new_near = groups_of_three(old[:6]), groups_of_three(new[:6])
+    if 3 * len(shared) >= max(len(old), len(new)) or old_near & new_near:
+        return False
+    # Fewer shared lines count only close to the prompt, and only if they are not its heading:
+    # those further up can belong to older prompts.
+    return shared & (old_near | new_near) <= groups_of_three(now[:same])
 
 
 def compute_due_time(

@@ -1535,6 +1535,10 @@ class EngineTests(unittest.TestCase):
             "log and progress above": lambda i: (
                 above[:-1] + [f"{i} %"] + [f"error {n}" for n in range(5 * i)] + [prompt]
             ),
+            "two fields and a line that comes and goes above": lambda i: (
+                above[:20] + [f"Elapsed {i} s", "Ready", "Status", f"{i} %"]
+                + ["Checking..."] * (i % 2) + [prompt]
+            ),
             "line between two identical menus": lambda i: (
                 [*"abcdef", prompt] + ["Checking..."] * (i % 2) + [*"abcdef", prompt]
             ),
@@ -1577,6 +1581,16 @@ class EngineTests(unittest.TestCase):
                             self._answers_to(with_looks_between, send="y"),
                             [1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
                         )
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_new_prompt_after_two_menus_close_together_is_answered(self) -> None:
+        menu = ["---", "Options", "a) one", "b) two", "Ready", "Press Enter to continue"]
+        first = menu + ["step 1"] + menu
+        for distance in range(1, 31):
+            with self.subTest(distance=distance):
+                second = first + [f"output {i}" for i in range(distance)] + menu
+                screens = ["\n".join(first), "\n".join(second)]
+                self.assertEqual(self._answers_to(screens, send="y"), [1, 2])
 
     # Bugs caught: 0, False positives: 0
     def test_prompts_above_the_same_help_lines_are_each_answered(self) -> None:
