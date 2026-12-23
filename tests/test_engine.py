@@ -521,7 +521,11 @@ class EngineTests(unittest.TestCase):
                 # The overdue action must not make the watcher poll faster than normal.
                 self.assertIsNone(engine.next_due_seconds())
 
-                clock.advance(minutes=10)
+                clock.advance(minutes=9, seconds=59)
+                engine.tick()
+                self.assertEqual(len(engine.pending_actions()), 1)
+
+                clock.advance(seconds=1)
                 engine.tick()
                 self.assertEqual(engine.pending_actions(), [])
                 last_event = engine.recent_events()[-1]
@@ -578,8 +582,10 @@ class EngineTests(unittest.TestCase):
         for agent, status, minutes in (
             ("claude", "idle", 1),
             (None, "unknown", 7),
+            (None, "unknown", 0),
             ("claude", "working", 7),
             (None, "unknown", 7),
+            (None, "unknown", 0),
             ("claude", "idle", 1),
         ):
             client.set_pane(
