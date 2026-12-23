@@ -16,6 +16,7 @@ A simple, dependency-free [Herdr](https://herdr.dev) plugin that watches all pan
   - Cancels a pending rule schedule automatically if you manually resume the pane (`working`) before the reset time. If the pane goes idle again before the reset and still shows the limit message, the send is put back: a background agent that finishes or fails also makes the pane `working` for a moment.
   - Before a rule with an `agents` list sends, it checks that the pane still shows one of these agents. If the agent has exited or another one took its place, the send waits up to 10 minutes for it to come back and is then canceled, so `"continue"` does not end up in a shell.
   - Manual schedules survive activity and wait cleanly until the pane is no longer `working` or `blocked` (unless `--force` is passed).
+  - A manual schedule is only sent to what it was made for: the same kind of agent, or a shell. This also holds after a restart of Herdr, which restores the panes but not always their agents. If the pane shows something else when the text is due, it waits up to 10 minutes. Then the schedule is canceled, and a notification shows the text that was not sent.
   - Keeps a due send when Herdr is briefly unreachable and tries again on the next poll. If the request went out but no answer came back, it first checks whether the text already reached the pane.
   - Tracks panes by `terminal_id`, so scheduled actions follow panes moved across tabs or workspaces.
   - Deduplicates stale scrollback lines so old limit banners don't re-trigger in a loop.

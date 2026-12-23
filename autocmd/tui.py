@@ -205,6 +205,7 @@ class SchedulerController:
             press_enter=press_enter,
             reason=f"manual ({parsed.raw_match})",
             target_label=pane.agent_name,
+            agent_kind=pane.agent_kind,
         )
         add_schedule(self.paths.schedules_path, self.paths.schedules_lock_path, sched)
 

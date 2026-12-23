@@ -257,6 +257,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
     pane_id = raw_target
     terminal_id: str | None = None
     target_label: str | None = raw_target if agent_only else None
+    agent_kind: str | None = None
     server_reachable = True
     warning: str | None = None
     try:
@@ -265,6 +266,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
         pane_id = resolved.pane_id
         terminal_id = resolved.terminal_id
         target_label = resolved.agent_name
+        agent_kind = resolved.agent_kind
     except LookupError as exc:
         _emit_error(str(exc), as_json=as_json)
         return 1
@@ -294,6 +296,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
         press_enter=press_enter,
         reason=f"manual ({parsed.raw_match})",
         target_label=target_label,
+        agent_kind=agent_kind,
     )
     add_schedule(paths.schedules_path, paths.schedules_lock_path, sched)
 

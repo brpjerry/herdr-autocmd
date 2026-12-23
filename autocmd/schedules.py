@@ -28,6 +28,9 @@ class ManualSchedule:
     press_enter: bool = True
     reason: str = ""
     target_label: str | None = None
+    # The kind of agent the pane showed, such as "claude", or "" for a shell. None if that is not
+    # known: the schedule was made by an older version or while Herdr was not reachable.
+    agent_kind: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -44,6 +47,7 @@ class ManualSchedule:
             "press_enter": self.press_enter,
             "reason": self.reason,
             "target_label": self.target_label,
+            "agent_kind": self.agent_kind,
         }
 
     @classmethod
@@ -71,6 +75,7 @@ class ManualSchedule:
             target_label = (
                 str(raw_label).strip() or None if raw_label is not None else None
             )
+            raw_kind = raw.get("agent_kind")
             return cls(
                 id=sched_id,
                 pane_id=pane_id,
@@ -83,6 +88,7 @@ class ManualSchedule:
                 press_enter=press_enter,
                 reason=reason,
                 target_label=target_label,
+                agent_kind=str(raw_kind) if raw_kind is not None else None,
             )
         except (KeyError, TypeError, ValueError):
             return None

@@ -29,6 +29,11 @@ class HerdrApiError(RuntimeError):
         self.message = message
 
 
+def _agent_kind(agent: str | None, display_agent: str | None) -> str:
+    """The kind of agent in a pane, such as "claude", or "" for a pane without one."""
+    return (agent or display_agent or "").strip().lower()
+
+
 @dataclass(frozen=True)
 class PaneSnapshot:
     pane_id: str
@@ -44,6 +49,10 @@ class PaneSnapshot:
     cwd: str | None = None
     focused: bool = False
     agent_name: str | None = None
+
+    @property
+    def agent_kind(self) -> str:
+        return _agent_kind(self.agent, self.display_agent)
 
 
 @dataclass(frozen=True)
@@ -63,6 +72,7 @@ class AgentSnapshot:
 class ResolvedTarget:
     pane_id: str
     terminal_id: str | None
+    agent_kind: str
     agent_name: str | None = None
 
 
@@ -358,6 +368,7 @@ def resolve_target_pane(
             return ResolvedTarget(
                 pane_id=matched_pane.pane_id,
                 terminal_id=matched_pane.terminal_id,
+                agent_kind=matched_pane.agent_kind,
                 agent_name=matched_pane.agent_name,
             )
 
@@ -371,6 +382,7 @@ def resolve_target_pane(
         return ResolvedTarget(
             pane_id=matched_agent.pane_id,
             terminal_id=matched_agent.terminal_id,
+            agent_kind=_agent_kind(matched_agent.agent, matched_agent.display_agent),
             agent_name=matched_agent.name,
         )
 
