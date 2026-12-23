@@ -95,13 +95,15 @@ send_mode = "auto"
 | `buffer_seconds` | `60` | Extra seconds added after a parsed reset time. |
 | `fallback_delay_seconds` | *(none)* | Optional fallback delay if `parse_reset` cannot parse a time; omit to skip unparseable matches. |
 | `max_wait_seconds` | `86400` | Maximum allowed wait for a parsed reset time. A message whose reset is further away is ignored. The starter Claude rule uses `18300` (5 hours plus some slack), because an old "resets 1:50am" that is still on the screen would otherwise count as tomorrow's. It therefore also ignores a weekly limit that resets later than that. |
-| `cooldown_seconds` | `60` | Minimum seconds between two sends of the same rule to the same pane. A new message that appears during this time is picked up when it ends. |
+| `cooldown_seconds` | `60` | Minimum seconds between two sends of the same rule to the same pane. A new message that appears during this time is picked up when it ends. For "practically only once", use the maximum of `31536000`. |
 | `max_tries` | `7` | Give up after this many sends that did not help (see [Repeated errors](#repeated-errors)). `0` means no limit, which is the default for `timing = "immediate"`. |
 | `retry_waits_seconds` | `[60, 120, 300, 600, 1800, 3600]` | Minimum wait after the first send, the second send and so on before the rule tries again. The last value repeats if `max_tries` allows more. Default for `timing = "immediate"`: `[]` (no extra wait). |
 | `only_when_idle` | `true` | Avoid matching or firing while an agent is `working` or `blocked`. |
 | `cancel_on_activity` | `true` | Cancel a pending scheduled send if the pane becomes `working` first. With `timing = "parse_reset"`, the send is put back if the pane goes idle before the reset and still shows the message. |
 | `send` | *(required)* | Text to submit (followed by Enter). Use `""` with `send_mode = "pane_input"` to press Enter only. |
 | `send_mode` | `"auto"` | `"auto"` (`agent.prompt` for agents, `pane.send_input` for raw panes), `"agent_prompt"`, or `"pane_input"`. |
+
+All times are in seconds, up to one year (`31536000`). `inf`, `nan` and larger numbers are refused. If `rules.toml` has an error, `status` shows what is wrong. After a faulty edit, the watcher keeps the previous rules. If it starts with a faulty file, no rules run until the file is corrected.
 
 ### Repeated errors
 

@@ -18,6 +18,9 @@ VALID_SEND_MODES = frozenset({"auto", "agent_prompt", "pane_input"})
 DEFAULT_RETRY_WAITS_SECONDS = (60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0)
 DEFAULT_MAX_TRIES = len(DEFAULT_RETRY_WAITS_SECONDS) + 1
 
+# Longest time any setting accepts: one year. Due times far beyond that cannot be computed.
+MAX_SECONDS = 365 * 24 * 60 * 60
+
 
 class ConfigError(ValueError):
     """Raised when rules.toml contains invalid configuration."""
@@ -84,13 +87,19 @@ def ensure_config_file(config_dir: Path, default_rules_path: Path) -> tuple[Path
     return rules_path, True
 
 
-def _as_float(value: Any, field: str, *, minimum: float = 0.0) -> float:
+def _as_float(
+    value: Any, field: str, *, minimum: float = 0.0, too_large_hint: str = ""
+) -> float:
+    """Check a number of seconds."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{field} must be a number")
-    result = float(value)
-    if result < minimum:
+    if value < minimum:
         raise ConfigError(f"{field} must be >= {minimum}")
-    return result
+    if not value <= MAX_SECONDS:  # Written this way to refuse nan as well.
+        raise ConfigError(
+            f"{field} must be at most {MAX_SECONDS} seconds (one year){too_large_hint}"
+        )
+    return float(value)
 
 
 def _as_int(value: Any, field: str, *, minimum: int = 1) -> int:
@@ -228,6 +237,7 @@ def parse_config_text(text: str) -> Config:
             item.get("cooldown_seconds", 60.0),
             f"rules[{rule_id}].cooldown_seconds",
             minimum=0.0,
+            too_large_hint=f"; use {MAX_SECONDS} to send practically only once",
         )
         recovers = timing != "immediate"
         max_tries = _as_int(

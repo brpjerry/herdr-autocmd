@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 import unittest
 from zoneinfo import ZoneInfo
@@ -845,7 +846,7 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(client.sent, [])
                 self.assertEqual(engine.pending_actions(), [])
 
-    # Bugs caught: 0, False positives: 0
+    # Bugs caught: 0, False positives: 1
     def test_a_sent_action_is_not_repeated_when_recording_it_fails(self) -> None:
         cfg = parse_config_text(
             """
@@ -853,13 +854,14 @@ class EngineTests(unittest.TestCase):
             id = "once"
             substring = "LIMIT"
             timing = "immediate"
-            cooldown_seconds = inf
             send = "continue"
             """
         )
         clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
         client = FakeHerdrClient()
-        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        # The end of this cooldown cannot be computed. rules.toml does not accept it.
+        endless = replace(cfg.rules[0], cooldown_seconds=float("inf"))
+        engine = AutocmdEngine(replace(cfg, rules=(endless,)), client, now_fn=clock)
         client.set_pane(pane_id="w1:p1", terminal_id="t1", text="LIMIT")
         with self.assertRaises(OverflowError):
             engine.tick()
