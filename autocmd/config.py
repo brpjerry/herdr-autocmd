@@ -13,6 +13,11 @@ VALID_SOURCES = frozenset({"visible", "recent", "recent_unwrapped", "detection"}
 VALID_TIMINGS = frozenset({"immediate", "delay", "parse_reset"})
 VALID_SEND_MODES = frozenset({"auto", "agent_prompt", "pane_input"})
 
+# Defaults for rules that recover from an error ("delay" and "parse_reset"): one first try,
+# then one more after each wait. "immediate" rules answer prompts and have no limit.
+DEFAULT_RETRY_WAITS_SECONDS = (60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0)
+DEFAULT_MAX_TRIES = len(DEFAULT_RETRY_WAITS_SECONDS) + 1
+
 
 class ConfigError(ValueError):
     """Raised when rules.toml contains invalid configuration."""
@@ -35,6 +40,8 @@ class Rule:
     fallback_delay_seconds: float | None
     max_wait_seconds: float
     cooldown_seconds: float
+    max_tries: int
+    retry_waits_seconds: tuple[float, ...]
     only_when_idle: bool
     cancel_on_activity: bool
     send: str
@@ -222,6 +229,23 @@ def parse_config_text(text: str) -> Config:
             f"rules[{rule_id}].cooldown_seconds",
             minimum=0.0,
         )
+        recovers = timing != "immediate"
+        max_tries = _as_int(
+            item.get("max_tries", DEFAULT_MAX_TRIES if recovers else 0),
+            f"rules[{rule_id}].max_tries",
+            minimum=0,
+        )
+        raw_waits = item.get(
+            "retry_waits_seconds", list(DEFAULT_RETRY_WAITS_SECONDS) if recovers else []
+        )
+        if not isinstance(raw_waits, list):
+            raise ConfigError(
+                f"rules[{rule_id}].retry_waits_seconds must be a list of numbers"
+            )
+        retry_waits_seconds = tuple(
+            _as_float(wait, f"rules[{rule_id}].retry_waits_seconds[{i}]")
+            for i, wait in enumerate(raw_waits)
+        )
         only_when_idle = _as_bool(
             item.get("only_when_idle", True), f"rules[{rule_id}].only_when_idle"
         )
@@ -261,6 +285,8 @@ def parse_config_text(text: str) -> Config:
                 fallback_delay_seconds=fallback_delay_seconds,
                 max_wait_seconds=rule_max_wait,
                 cooldown_seconds=cooldown_seconds,
+                max_tries=max_tries,
+                retry_waits_seconds=retry_waits_seconds,
                 only_when_idle=only_when_idle,
                 cancel_on_activity=cancel_on_activity,
                 send=send,

@@ -16,6 +16,12 @@ notify = true
 # Safety cap (in seconds) for parsed reset times (default: 24 hours).
 max_wait_seconds = 86400
 
+# Rules with timing = "delay" or "parse_reset" stop repeating a send that does not help. If the
+# message comes back within about 5 minutes of a send, the rule waits longer before each further
+# try and then gives up. Change this per rule with (defaults shown):
+#   max_tries = 7                                            # 0 = never give up
+#   retry_waits_seconds = [60, 120, 300, 600, 1800, 3600]    # 1, 2, 5, 10, 30 and 60 minutes
+
 [[rules]]
 id = "claude-5h-limit"
 enabled = true
@@ -70,7 +76,7 @@ send_mode = "auto"
 [[rules]]
 id = "agy-not-found-404"
 enabled = true
-description = "Send 'continue' to Antigravity 30s after a transient NOT_FOUND (code 404) error (retries at most once per 60s cooldown)"
+description = "Send 'continue' to Antigravity 30s after a transient NOT_FOUND (code 404) error (gives up after 7 tries, 1 minute to 1 hour apart)"
 agents = ["agy", "antigravity", "antigravity-cli", "antigravity_cli"]
 substring = "NOT_FOUND (code 404): Requested entity was not found."
 lines = 25
@@ -78,6 +84,8 @@ source = "recent_unwrapped"
 timing = "delay"
 delay_seconds = 30
 cooldown_seconds = 60
+max_tries = 7
+retry_waits_seconds = [60, 120, 300, 600, 1800, 3600]
 only_when_idle = true
 cancel_on_activity = true
 send = "continue"
