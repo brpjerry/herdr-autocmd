@@ -68,7 +68,7 @@ class ScheduledAction:
     press_enter: bool = True
     target_label: str | None = None
     # Why an overdue action is still waiting: "working", "blocked", "unreachable", "agent gone",
-    # or "unconfirmed" while an earlier send to the same pane is being checked.
+    # "error", or "unconfirmed" while an earlier send to the same pane is being checked.
     deferred_status: str | None = None
     # Since when a due send finds its pane without the agent it is meant for.
     agent_gone_since: datetime | None = None
@@ -438,83 +438,107 @@ class AutocmdEngine:
         in_order = sorted(
             self._pending.items(), key=lambda item: (item[1].unanswered is None, item[1].due_at)
         )
+        # Panes where a scheduled command failed. Later commands wait for it, to keep their order.
+        failed: set[str] = set()
         for key, action in in_order:
             pane = panes_by_term.get(action.terminal_id)
             if pane is None:
                 self._pending.pop(key, None)
                 continue
+            is_manual = action.manual_schedule_id is not None
+            if is_manual and action.terminal_id in failed and action.due_at <= current:
+                action.deferred_status = "error"
+                continue
+            try:
+                self._process_action(key, action, pane, current)
+            except HerdrConnectionError:
+                raise
+            except Exception:
+                # Tried again on the next check, but not in a hurry.
+                action.deferred_status = "error"
+                if is_manual:
+                    failed.add(action.terminal_id)
+                self._log_unexpected_error(pane, action.rule_id)
 
-            if action.unanswered is not None:
-                reached = self._unanswered_send_reached_pane(pane, action, current)
-                if reached is None:
-                    continue
-                if reached:
-                    self._pending.pop(key, None)
-                    self._finish_manual_schedule(action.manual_schedule_id)
-                    self._mark_sent(
-                        pane, action, current, "without an answer from Herdr", confirmed=False
+    def _process_action(
+        self,
+        key: tuple[str, str],
+        action: ScheduledAction,
+        pane: PaneSnapshot,
+        current: datetime,
+    ) -> None:
+        """Cancel, hold or send one scheduled action."""
+        if action.unanswered is not None:
+            reached = self._unanswered_send_reached_pane(pane, action, current)
+            if reached is None:
+                return
+            if reached:
+                self._pending.pop(key, None)
+                self._finish_manual_schedule(action.manual_schedule_id)
+                self._mark_sent(
+                    pane, action, current, "without an answer from Herdr", confirmed=False
+                )
+                return
+            action.unanswered = None
+
+        if (
+            action.cancel_on_activity
+            and not action.any_status
+            and pane.agent_status == "working"
+        ):
+            self._pending.pop(key, None)
+            self._rule_state.setdefault(key, RulePaneState()).interrupted = action
+            # Look at the pane again even if this check ends before it gets there.
+            self._last_pane_signature.pop(pane.terminal_id, None)
+            self._record_event(
+                "cancelled",
+                rule_id=action.rule_id,
+                pane_id=pane.pane_id,
+                detail="pane became active (working) before scheduled send",
+            )
+            return
+
+        if current < action.due_at:
+            return
+
+        if self._awaits_confirmation(action.terminal_id):
+            action.deferred_status = "unconfirmed"
+            return
+
+        if action.manual_schedule_id is not None:
+            if action.only_when_idle and pane.agent_status in ("working", "blocked"):
+                if action.deferred_status != pane.agent_status:
+                    action.deferred_status = pane.agent_status
+                    self._record_event(
+                        "waiting",
+                        rule_id=action.rule_id,
+                        pane_id=pane.pane_id,
+                        detail=f"pane is {pane.agent_status}; waiting until ready before sending scheduled input",
                     )
-                    continue
-                action.unanswered = None
-
-            if (
-                action.cancel_on_activity
-                and not action.any_status
-                and pane.agent_status == "working"
-            ):
+                return
+            if self._execute_action(pane, action, current):
                 self._pending.pop(key, None)
-                self._rule_state.setdefault(key, RulePaneState()).interrupted = action
-                # Look at the pane again even if this check ends before it gets there.
-                self._last_pane_signature.pop(pane.terminal_id, None)
-                self._record_event(
-                    "cancelled",
-                    rule_id=action.rule_id,
-                    pane_id=pane.pane_id,
-                    detail="pane became active (working) before scheduled send",
-                )
-                continue
+                self._finish_manual_schedule(action.manual_schedule_id)
+            return
 
-            if current < action.due_at:
-                continue
+        if self._waits_for_agent(pane, action, current):
+            return
 
-            if self._awaits_confirmation(action.terminal_id):
-                action.deferred_status = "unconfirmed"
-                continue
+        if action.only_when_idle and pane.agent_status == "working":
+            action.deferred_status = "working"
+            return
 
-            if action.manual_schedule_id is not None:
-                if action.only_when_idle and pane.agent_status in ("working", "blocked"):
-                    if action.deferred_status != pane.agent_status:
-                        action.deferred_status = pane.agent_status
-                        self._record_event(
-                            "waiting",
-                            rule_id=action.rule_id,
-                            pane_id=pane.pane_id,
-                            detail=f"pane is {pane.agent_status}; waiting until ready before sending scheduled input",
-                        )
-                    continue
-                if self._execute_action(pane, action, current):
-                    self._pending.pop(key, None)
-                    self._finish_manual_schedule(action.manual_schedule_id)
-                continue
+        if pane.agent_status == "blocked" and not action.any_status:
+            self._pending.pop(key, None)
+            self._record_event(
+                "skipped",
+                rule_id=action.rule_id,
+                pane_id=pane.pane_id,
+                detail="pane is blocked on an approval/question dialog; not sending input",
+            )
+            return
 
-            if self._waits_for_agent(pane, action, current):
-                continue
-
-            if action.only_when_idle and pane.agent_status == "working":
-                action.deferred_status = "working"
-                continue
-
-            if pane.agent_status == "blocked" and not action.any_status:
-                self._pending.pop(key, None)
-                self._record_event(
-                    "skipped",
-                    rule_id=action.rule_id,
-                    pane_id=pane.pane_id,
-                    detail="pane is blocked on an approval/question dialog; not sending input",
-                )
-                continue
-
-            self._execute_action(pane, action, current)
+        self._execute_action(pane, action, current)
 
     def _waits_for_agent(
         self, pane: PaneSnapshot, action: ScheduledAction, current: datetime
@@ -621,149 +645,161 @@ class AutocmdEngine:
     def _scan_pane(
         self, pane: PaneSnapshot, enabled_rules: list[Rule], current: datetime
     ) -> None:
-        applicable = [
-            r for r in enabled_rules if r.matches_agent(pane.agent, pane.display_agent)
-        ]
-        if not applicable:
-            return
-
         # Cache reads per (source, lines) so multiple rules targeting the same pane only read once.
         read_cache: dict[tuple[str, int], str] = {}
 
-        for rule in applicable:
-            key = (pane.terminal_id, rule.id)
-            if key in self._pending:
-                continue
+        for rule in enabled_rules:
+            try:
+                if rule.matches_agent(pane.agent, pane.display_agent):
+                    self._scan_rule(pane, rule, read_cache, current)
+            except HerdrConnectionError:
+                raise
+            except HerdrApiError as exc:
+                logger.debug("pane.read failed for %s (%s): %s", pane.pane_id, rule.id, exc)
+                return
+            except Exception:
+                self._log_unexpected_error(pane, rule.id)
 
-            state = self._rule_state.setdefault(key, RulePaneState())
-            if rule.only_when_idle and pane.agent_status in ("working", "blocked"):
-                state.held_since = None
-                continue
+    @staticmethod
+    def _log_unexpected_error(pane: PaneSnapshot, rule_id: str) -> None:
+        """Log the current exception. The other panes and rules carry on."""
+        logger.exception("Unexpected error in pane %s (rule %s)", pane.pane_id, rule_id)
 
-            cache_key = (rule.source, rule.lines)
-            if cache_key not in read_cache:
-                try:
-                    snap = self.client.read_pane(pane.pane_id, rule.source, rule.lines)
-                    read_cache[cache_key] = snap.text
-                except HerdrApiError as exc:
-                    logger.debug(
-                        "pane.read failed for %s (%s): %s", pane.pane_id, rule.id, exc
-                    )
-                    return
+    def _scan_rule(
+        self,
+        pane: PaneSnapshot,
+        rule: Rule,
+        read_cache: dict[tuple[str, int], str],
+        current: datetime,
+    ) -> None:
+        """Look for a new match of one rule in a pane and schedule or send its text."""
+        key = (pane.terminal_id, rule.id)
+        if key in self._pending:
+            return
 
-            text = read_cache[cache_key]
-            match = find_rule_match(rule, text)
-
-            if match is None:
-                state.interrupted = None
-                state.held_since = None
-                state.handled_current_match = False
-                state.last_match_count = 0
-                state.last_sent_count_before_match = 0
-                state.sent_lines_below_match = Counter()
-                continue
-
-            is_new = self._is_new_match(rule, state, match, text)
-            if is_new and state.cooldown_until is not None and current < state.cooldown_until:
-                # The pane may never change again, so look once more when the cooldown ends.
-                recheck_at = self._recheck_at.get(pane.terminal_id, state.cooldown_until)
-                self._recheck_at[pane.terminal_id] = min(recheck_at, state.cooldown_until)
-                if state.held_since is None or state.held_snippet != match.snippet:
-                    state.held_since = current
-                    state.held_snippet = match.snippet
-                continue
-
-            # Delays and "resets in 2h" count from when the message appeared.
-            seen_at = current
-            if state.held_since is not None and state.held_snippet == match.snippet:
-                seen_at = state.held_since
+        state = self._rule_state.setdefault(key, RulePaneState())
+        if rule.only_when_idle and pane.agent_status in ("working", "blocked"):
             state.held_since = None
+            return
 
-            if not is_new:
-                # Track shrinking count if older duplicate matches scroll off the top.
-                if match.snippet == state.last_matched_snippet:
-                    state.last_match_count = min(
-                        state.last_match_count, match.match_count
-                    )
-                self._restore_interrupted(pane, rule, state, current)
-                continue
+        cache_key = (rule.source, rule.lines)
+        if cache_key not in read_cache:
+            snap = self.client.read_pane(pane.pane_id, rule.source, rule.lines)
+            read_cache[cache_key] = snap.text
 
-            sent_count_before = (
-                text[: match.match_start].count(rule.send) if rule.send else 0
-            )
+        text = read_cache[cache_key]
+        match = find_rule_match(rule, text)
+
+        if match is None:
             state.interrupted = None
-            state.handled_current_match = True
-            state.last_matched_snippet = match.snippet
-            state.last_match_count = match.match_count
-            state.last_sent_count_before_match = sent_count_before
-            state.sent_lines_below_match = _lines_with(rule.send, text[match.match_end :])
-            state.answered_last_match = False
+            state.held_since = None
+            state.handled_current_match = False
+            state.last_match_count = 0
+            state.last_sent_count_before_match = 0
+            state.sent_lines_below_match = Counter()
+            return
 
-            if state.last_fired_at is not None and current > state.last_fired_at + timedelta(
-                seconds=rule.cooldown_seconds + RETRY_WINDOW_SECONDS
-            ):
-                state.tries = 0
-            due_at, reason = compute_due_time(rule, match.parse_window, seen_at)
-            if due_at is None:
-                self._record_event(
-                    "ignored",
-                    rule_id=rule.id,
-                    pane_id=pane.pane_id,
-                    detail=reason,
+        is_new = self._is_new_match(rule, state, match, text)
+        if is_new and state.cooldown_until is not None and current < state.cooldown_until:
+            # The pane may never change again, so look once more when the cooldown ends.
+            recheck_at = self._recheck_at.get(pane.terminal_id, state.cooldown_until)
+            self._recheck_at[pane.terminal_id] = min(recheck_at, state.cooldown_until)
+            if state.held_since is None or state.held_snippet != match.snippet:
+                state.held_since = current
+                state.held_snippet = match.snippet
+            return
+
+        # Delays and "resets in 2h" count from when the message appeared.
+        seen_at = current
+        if state.held_since is not None and state.held_snippet == match.snippet:
+            seen_at = state.held_since
+        state.held_since = None
+
+        if not is_new:
+            # Track shrinking count if older duplicate matches scroll off the top.
+            if match.snippet == state.last_matched_snippet:
+                state.last_match_count = min(
+                    state.last_match_count, match.match_count
                 )
-                continue
+            self._restore_interrupted(pane, rule, state, current)
+            return
 
-            if rule.max_tries and state.tries >= rule.max_tries:
-                self._give_up(pane, rule, state.tries)
-                continue
+        sent_count_before = (
+            text[: match.match_start].count(rule.send) if rule.send else 0
+        )
+        state.interrupted = None
+        state.handled_current_match = True
+        state.last_matched_snippet = match.snippet
+        state.last_match_count = match.match_count
+        state.last_sent_count_before_match = sent_count_before
+        state.sent_lines_below_match = _lines_with(rule.send, text[match.match_end :])
+        state.answered_last_match = False
 
-            if state.tries and state.last_fired_at is not None:
-                # The last send did not help: wait longer before each further try.
-                if rule.retry_waits_seconds:
-                    wait = rule.retry_waits_seconds[
-                        min(state.tries, len(rule.retry_waits_seconds)) - 1
-                    ]
-                    earliest = state.last_fired_at + timedelta(seconds=wait)
-                    if due_at < earliest:
-                        due_at = earliest
-                        reason = f"waiting {wait:g}s after the last try"
-                of_max = f" of {rule.max_tries}" if rule.max_tries else ""
-                reason = f"{reason}; try {state.tries + 1}{of_max}"
-
-            action = ScheduledAction(
-                terminal_id=pane.terminal_id,
-                pane_id=pane.pane_id,
+        if state.last_fired_at is not None and current > state.last_fired_at + timedelta(
+            seconds=rule.cooldown_seconds + RETRY_WINDOW_SECONDS
+        ):
+            state.tries = 0
+        due_at, reason = compute_due_time(rule, match.parse_window, seen_at)
+        if due_at is None:
+            self._record_event(
+                "ignored",
                 rule_id=rule.id,
-                send=rule.send,
-                send_mode=rule.send_mode,
-                due_at=due_at,
-                created_at=current,
-                matched_snippet=match.snippet,
-                reason=reason,
-                cancel_on_activity=rule.cancel_on_activity,
-                only_when_idle=rule.only_when_idle,
-                cooldown_seconds=rule.cooldown_seconds,
-                has_agent_filter=bool(rule.agents),
-                any_status=due_at <= current and not rule.only_when_idle,
+                pane_id=pane.pane_id,
+                detail=reason,
             )
+            return
 
-            # Pending until the send went through, so a connection error leaves it queued.
-            self._pending[key] = action
-            if due_at <= current:
-                self._execute_action(pane, action, current)
-            else:
-                due_str = format_local_datetime(due_at)
-                detail = f"scheduled {rule.send!r} for {due_str} ({reason})"
-                self._record_event(
-                    "scheduled",
-                    rule_id=rule.id,
-                    pane_id=pane.pane_id,
-                    detail=detail,
-                )
-                self._notify(
-                    f"Autocmd scheduled ({rule.id})",
-                    f"Will send {rule.send!r} to {pane.pane_id} at {due_str}",
-                )
+        if rule.max_tries and state.tries >= rule.max_tries:
+            self._give_up(pane, rule, state.tries)
+            return
+
+        if state.tries and state.last_fired_at is not None:
+            # The last send did not help: wait longer before each further try.
+            if rule.retry_waits_seconds:
+                wait = rule.retry_waits_seconds[
+                    min(state.tries, len(rule.retry_waits_seconds)) - 1
+                ]
+                earliest = state.last_fired_at + timedelta(seconds=wait)
+                if due_at < earliest:
+                    due_at = earliest
+                    reason = f"waiting {wait:g}s after the last try"
+            of_max = f" of {rule.max_tries}" if rule.max_tries else ""
+            reason = f"{reason}; try {state.tries + 1}{of_max}"
+
+        action = ScheduledAction(
+            terminal_id=pane.terminal_id,
+            pane_id=pane.pane_id,
+            rule_id=rule.id,
+            send=rule.send,
+            send_mode=rule.send_mode,
+            due_at=due_at,
+            created_at=current,
+            matched_snippet=match.snippet,
+            reason=reason,
+            cancel_on_activity=rule.cancel_on_activity,
+            only_when_idle=rule.only_when_idle,
+            cooldown_seconds=rule.cooldown_seconds,
+            has_agent_filter=bool(rule.agents),
+            any_status=due_at <= current and not rule.only_when_idle,
+        )
+
+        # Pending until the send went through, so a connection error leaves it queued.
+        self._pending[key] = action
+        if due_at <= current:
+            self._execute_action(pane, action, current)
+        else:
+            due_str = format_local_datetime(due_at)
+            detail = f"scheduled {rule.send!r} for {due_str} ({reason})"
+            self._record_event(
+                "scheduled",
+                rule_id=rule.id,
+                pane_id=pane.pane_id,
+                detail=detail,
+            )
+            self._notify(
+                f"Autocmd scheduled ({rule.id})",
+                f"Will send {rule.send!r} to {pane.pane_id} at {due_str}",
+            )
 
     def _restore_interrupted(
         self, pane: PaneSnapshot, rule: Rule, state: RulePaneState, current: datetime

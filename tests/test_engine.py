@@ -32,7 +32,7 @@ class FakeHerdrClient:
         # lost after the request went out; text_typed says whether Herdr typed it anyway.
         self.connection_error_once: HerdrConnectionError | None = None
         self.text_typed = False
-        self.read_error_once: HerdrConnectionError | None = None
+        self.read_error_once: Exception | None = None
 
     def _fail_once(self, pane_id: str, text: str) -> None:
         if self.connection_error_once is None:
@@ -846,7 +846,7 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(client.sent, [])
                 self.assertEqual(engine.pending_actions(), [])
 
-    # Bugs caught: 0, False positives: 1
+    # Bugs caught: 0, False positives: 2
     def test_a_sent_action_is_not_repeated_when_recording_it_fails(self) -> None:
         cfg = parse_config_text(
             """
@@ -863,7 +863,7 @@ class EngineTests(unittest.TestCase):
         endless = replace(cfg.rules[0], cooldown_seconds=float("inf"))
         engine = AutocmdEngine(replace(cfg, rules=(endless,)), client, now_fn=clock)
         client.set_pane(pane_id="w1:p1", terminal_id="t1", text="LIMIT")
-        with self.assertRaises(OverflowError):
+        with self.assertLogs("herdr_autocmd", "ERROR"):
             engine.tick()
         engine.tick()
         self.assertEqual(len(client.sent), 1)
@@ -914,7 +914,7 @@ class EngineTests(unittest.TestCase):
             ["pwd", "cd project", "make deploy"],
         )
 
-    # Bugs caught: 0, False positives: 0
+    # Bugs caught: 0, False positives: 1
     def test_a_pane_that_cannot_be_scanned_does_not_block_the_others(self) -> None:
         clock = FakeClock(datetime(2026, 12, 6, 14, 0, 0, tzinfo=LA_TZ))
         client = FakeHerdrClient()
@@ -930,10 +930,122 @@ class EngineTests(unittest.TestCase):
             return real_read(pane_id, source, lines)
 
         client.read_pane = read
-        with self.assertRaises(ValueError):
+        with self.assertLogs("herdr_autocmd", "ERROR") as logs:
             engine.tick()
-        engine.tick()
         self.assertEqual([a.pane_id for a in engine.pending_actions()], ["w1:good"])
+        self.assertIn("pane w1:bad (rule claude-5h-limit)", logs.output[0])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_rule_that_fails_does_not_block_the_next_rule_in_the_pane(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "bad"
+            substring = "LIMIT"
+            source = "visible"
+            timing = "immediate"
+            send = "continue"
+
+            [[rules]]
+            id = "good"
+            substring = "LIMIT"
+            source = "recent"
+            timing = "immediate"
+            send = "continue"
+            """
+        )
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(cfg, client)
+        client.set_pane(pane_id="w1:p1", terminal_id="t1", text="LIMIT")
+        real_read = client.read_pane
+
+        def read(pane_id: str, source: str, lines: int) -> PaneReadSnapshot:
+            if source == "visible":
+                raise ValueError("unexpected text")
+            return real_read(pane_id, source, lines)
+
+        client.read_pane = read
+        with self.assertLogs("herdr_autocmd", "ERROR"):
+            engine.tick()
+        self.assertEqual(client.sent, [("agent.prompt", "w1:p1", "continue")])
+
+    # Bugs caught: 0, False positives: 0
+    def test_scheduled_commands_keep_their_order_when_one_fails_unexpectedly(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 6, 10, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(parse_config_text("rules = []\n"), client, now_fn=clock)
+        for number in ("1", "2"):
+            client.set_pane(
+                pane_id=f"w1:p{number}", terminal_id=f"t{number}", text="$", agent=None
+            )
+        engine.sync_manual_schedules(
+            [
+                ManualSchedule(
+                    id=send,
+                    pane_id=f"w1:p{number}",
+                    terminal_id=f"t{number}",
+                    send=send,
+                    send_mode="auto",
+                    due_at=clock() + timedelta(seconds=seconds),
+                    created_at=clock(),
+                )
+                for number, send, seconds in (
+                    ("1", "cd project", 0),
+                    ("1", "make deploy", 1),
+                    ("2", "ls", 2),
+                )
+            ]
+        )
+        client.read_error_once = ValueError("unexpected text")
+        clock.advance(seconds=2)
+        with self.assertLogs("herdr_autocmd", "ERROR"):
+            engine.tick()
+        self.assertEqual(client.sent, [("pane.send_input", "w1:p2", "ls")])
+        self.assertIsNone(engine.next_due_seconds())
+
+        engine.tick()
+        self.assertEqual([text for _, _, text in client.sent], ["ls", "cd project", "make deploy"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_due_send_that_fails_unexpectedly_does_not_block_the_others(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+        text = "You've hit your limit · resets 5pm (America/Los_Angeles)"
+        for name in ("bad", "good"):
+            client.set_pane(pane_id=f"w1:{name}", terminal_id=name, text=text)
+        engine.tick()
+        real_prompt = client.prompt_agent
+
+        def prompt(pane_id: str, text: str) -> dict:
+            if pane_id == "w1:bad":
+                raise ValueError("unexpected answer")
+            return real_prompt(pane_id, text)
+
+        client.prompt_agent = prompt
+        client.set_pane(pane_id="w1:new", terminal_id="new", text=text.replace("5pm", "6pm"))
+        clock.advance(hours=1, seconds=30)
+        with self.assertLogs("herdr_autocmd", "ERROR") as logs:
+            engine.tick()
+        self.assertEqual(client.sent, [("agent.prompt", "w1:good", "continue")])
+        self.assertIn("pane w1:bad (rule claude-5h-limit)", logs.output[0])
+        self.assertEqual([a.pane_id for a in engine.pending_actions()], ["w1:bad", "w1:new"])
+        # The failing send must not make the watcher poll faster than normal.
+        self.assertGreater(engine.next_due_seconds(), 60)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_limit_with_an_impossible_timezone_is_scheduled_in_local_time(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 6, 14, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+        client.set_pane(
+            pane_id="w1:p1", terminal_id="t1", text="You've hit your limit · resets 5pm (/tmp)"
+        )
+        engine.tick()
+        self.assertEqual(
+            [a.due_at for a in engine.pending_actions()],
+            [datetime(2026, 12, 6, 17, 0, 30, tzinfo=LA_TZ)],
+        )
 
     # Bugs caught: 0, False positives: 0
     def test_new_limit_during_cooldown_is_scheduled_once_it_ends(self) -> None:
