@@ -68,7 +68,7 @@ class ScheduledAction:
     press_enter: bool = True
     target_label: str | None = None
     # Why an overdue action is still waiting: "working", "blocked", "unreachable", "agent gone",
-    # or "unconfirmed" while an earlier send to the same pane is being checked.
+    # "error", or "unconfirmed" while an earlier send to the same pane is being checked.
     deferred_status: str | None = None
     # Since when a due send finds its pane without the agent it is meant for.
     agent_gone_since: datetime | None = None
@@ -438,10 +438,16 @@ class AutocmdEngine:
         in_order = sorted(
             self._pending.items(), key=lambda item: (item[1].unanswered is None, item[1].due_at)
         )
+        # Panes where a scheduled command failed. Later commands wait for it, to keep their order.
+        failed: set[str] = set()
         for key, action in in_order:
             pane = panes_by_term.get(action.terminal_id)
             if pane is None:
                 self._pending.pop(key, None)
+                continue
+            is_manual = action.manual_schedule_id is not None
+            if is_manual and action.terminal_id in failed and action.due_at <= current:
+                action.deferred_status = "error"
                 continue
             try:
                 self._process_action(key, action, pane, current)
@@ -450,6 +456,8 @@ class AutocmdEngine:
             except Exception:
                 # Tried again on the next check, but not in a hurry.
                 action.deferred_status = "error"
+                if is_manual:
+                    failed.add(action.terminal_id)
                 self._log_unexpected_error(pane, action.rule_id)
 
     def _process_action(
@@ -637,18 +645,13 @@ class AutocmdEngine:
     def _scan_pane(
         self, pane: PaneSnapshot, enabled_rules: list[Rule], current: datetime
     ) -> None:
-        applicable = [
-            r for r in enabled_rules if r.matches_agent(pane.agent, pane.display_agent)
-        ]
-        if not applicable:
-            return
-
         # Cache reads per (source, lines) so multiple rules targeting the same pane only read once.
         read_cache: dict[tuple[str, int], str] = {}
 
-        for rule in applicable:
+        for rule in enabled_rules:
             try:
-                self._scan_rule(pane, rule, read_cache, current)
+                if rule.matches_agent(pane.agent, pane.display_agent):
+                    self._scan_rule(pane, rule, read_cache, current)
             except HerdrConnectionError:
                 raise
             except HerdrApiError as exc:
