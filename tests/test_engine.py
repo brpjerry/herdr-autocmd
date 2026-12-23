@@ -1532,6 +1532,12 @@ class EngineTests(unittest.TestCase):
             "progress below older prompts": lambda i: with_older_prompts + [f"{i} %", prompt],
             "clock at the top": lambda i: [f"9:{i:02} AM"] + above[:20] + [prompt],
             "log above": lambda i: above + [f"error {n}" for n in range(5 * i)] + [prompt],
+            "log and progress above": lambda i: (
+                above[:-1] + [f"{i} %"] + [f"error {n}" for n in range(5 * i)] + [prompt]
+            ),
+            "line between two identical menus": lambda i: (
+                [*"abcdef", prompt] + ["Checking..."] * (i % 2) + [*"abcdef", prompt]
+            ),
             "progress below an older prompt with the same lines above": lambda i: (
                 above + ["---", "Ready", prompt] + above[:18] + [f"{i} %", "---", "Ready", prompt]
             ),
@@ -1571,6 +1577,19 @@ class EngineTests(unittest.TestCase):
                             self._answers_to(with_looks_between, send="y"),
                             [1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
                         )
+
+    # Bugs caught: 0, False positives: 0
+    def test_prompts_above_the_same_help_lines_are_each_answered(self) -> None:
+        for earlier_lines in (["$ ./install.sh"], [f"line {i}" for i in range(30)]):
+            for distance in range(1, 31):
+                with self.subTest(earlier=earlier_lines[0], distance=distance):
+                    text = list(earlier_lines)
+                    screens = []
+                    for prompt in range(5):
+                        text += ["Press Enter to continue"] + [f"help {i}" for i in range(6)]
+                        screens.append("\n".join(text))
+                        text += [f"step {prompt}, line {i}" for i in range(distance)]
+                    self.assertEqual(self._answers_to(screens, send="y"), [1, 2, 3, 4, 5])
 
     # Bugs caught: 0, False positives: 0
     def test_an_identical_prompt_during_the_cooldown_is_answered_once_it_ends(self) -> None:
