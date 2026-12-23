@@ -201,6 +201,32 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 parse_config_text(snippet)
 
+    # Bugs caught: 0, False positives: 0
+    def test_times_that_cannot_be_computed_with_are_refused(self) -> None:
+        rule = '[[rules]]\nid = "r"\nsubstring = "x"\nsend = "continue"\n'
+        year = 365 * 24 * 60 * 60
+        for setting, before in (
+            ("poll_interval_seconds", ""),
+            ("max_wait_seconds", ""),
+            ("delay_seconds", rule),
+            ("buffer_seconds", rule),
+            ("fallback_delay_seconds", rule),
+            ("max_wait_seconds", rule),
+            ("cooldown_seconds", rule),
+            ("retry_waits_seconds", rule),
+        ):
+            as_list = setting == "retry_waits_seconds"
+            for value in ("inf", "-inf", "nan", "1e300", "1" + "0" * 400, str(year + 1)):
+                with self.subTest(setting=setting, in_rule=bool(before), value=value[:10]):
+                    line = f"{setting} = " + (f"[{value}]" if as_list else value)
+                    with self.assertRaisesRegex(ConfigError, setting):
+                        parse_config_text(before + line)
+            parse_config_text(before + f"{setting} = " + (f"[{year}]" if as_list else str(year)))
+
+        # Someone who wants to send only once learns how.
+        with self.assertRaisesRegex(ConfigError, f"use {year} to send practically only once"):
+            parse_config_text(rule + "cooldown_seconds = inf")
+
 
 if __name__ == "__main__":
     unittest.main()

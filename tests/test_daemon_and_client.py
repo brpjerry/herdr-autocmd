@@ -477,6 +477,36 @@ class WatcherLifecycleTests(unittest.TestCase):
                     server.close()
 
     # Bugs caught: 0, False positives: 0
+    def test_a_bad_edit_of_the_rules_keeps_the_previous_ones_and_shows_in_the_status(self) -> None:
+        paths = make_paths(self.base, poll_interval=0.2)
+        server = MockHerdrSocketServer(paths.socket_path)
+        server.panes = [IDLE_TRIGGER_PANE]
+        server.start()
+        self.addCleanup(server.close)
+        real_dispatch = server._dispatch
+
+        def edit_during_first_check(req: dict) -> dict:
+            # The watcher read the good rules at its start. The trigger appears after the edit.
+            if req["method"] == "pane.read" and not server.pane_text:
+                server.pane_text["w1:p1"] = "TRIGGER_CONTINUE"
+                server.panes = [{**IDLE_TRIGGER_PANE, "revision": 2}]
+                with paths.rules_path.open("a", encoding="utf-8") as rules:
+                    rules.write("cooldown_seconds = inf\n")
+                return {
+                    "id": req["id"],
+                    "result": {"read": {"pane_id": "w1:p1", "text": "", "revision": 1}},
+                }
+            return real_dispatch(req)
+
+        server._dispatch = edit_during_first_check
+        self._run_in_process(paths, max_ticks=3)
+        self.assertEqual(server.prompts, [("w1:p1", "continue")])
+        code, status = self._cli(paths, "status")
+        self.assertEqual(code, 0)
+        self.assertIn("config error: rules[test-continue].cooldown_seconds must be", status)
+        self.assertIn("Rules (1/1 enabled)", status)
+
+    # Bugs caught: 0, False positives: 0
     def test_attempts_on_a_stalled_server_get_rarer_up_to_a_limit(self) -> None:
         delays = [_retry_delay(2.0, failures) for failures in range(1, 5000)]
         self.assertEqual(delays[:5], [2.0, 4.0, 8.0, 16.0, 30.0])
