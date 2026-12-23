@@ -33,6 +33,9 @@ source = "recent_unwrapped"
 timing = "parse_reset"
 buffer_seconds = 60
 fallback_delay_seconds = 300
+# A reset is at most 5 hours away (plus the buffer and some slack). A later time comes from an old
+# message: it has no date, so once it has passed it looks like tomorrow's.
+max_wait_seconds = 18300
 cooldown_seconds = 60
 only_when_idle = true
 cancel_on_activity = true

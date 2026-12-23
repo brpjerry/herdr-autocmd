@@ -225,6 +225,165 @@ class EngineTests(unittest.TestCase):
         engine.tick()
         self.assertEqual(client.sent, [])
 
+    # Bugs caught: 0, False positives: 0
+    def test_brief_activity_before_the_reset_keeps_the_send(self) -> None:
+        # A background agent that fails wakes the main session, which hits the limit again at
+        # once. The screen then ends with the same limit message as before.
+        clock = FakeClock(datetime(2026, 12, 22, 0, 23, 53, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+        due_at = datetime(2026, 12, 22, 1, 50, 30, tzinfo=LA_TZ)
+
+        def show(status: str, revision: int) -> None:
+            client.set_pane(
+                pane_id="w1:p1",
+                terminal_id="t1",
+                text="You've hit your limit · resets 1:50am (America/Los_Angeles)",
+                agent_status=status,
+                revision=revision,
+            )
+            engine.tick()
+
+        show("idle", 1)
+        for revision in (2, 4):  # Every background agent does this once.
+            clock.advance(minutes=2)
+            show("working", revision)
+            self.assertEqual(engine.pending_actions(), [])
+            clock.advance(seconds=2)
+            show("idle", revision + 1)
+            self.assertEqual([a.due_at for a in engine.pending_actions()], [due_at])
+        self.assertEqual(len(client.notifications), 1)
+
+        clock.current = due_at
+        engine.tick()
+        self.assertEqual(client.sent, [("agent.prompt", "w1:p1", "continue")])
+
+    # Bugs caught: 0, False positives: 0
+    def test_activity_that_lasts_past_the_reset_drops_the_send(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 6, 16, 50, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+
+        text = "You've hit your limit · resets 5pm (America/Los_Angeles)"
+        for revision, status in enumerate(("idle", "working", "idle"), start=1):
+            client.set_pane(
+                pane_id="w1:p1", terminal_id="t1", text=text, agent_status=status, revision=revision
+            )
+            engine.tick()
+            clock.advance(minutes=9)
+
+        # The agent worked past 5 PM, so it is no longer limited. The old message says nothing.
+        self.assertEqual(engine.pending_actions(), [])
+        self.assertEqual(client.sent, [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_resumed_pane_without_the_message_gets_no_send(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+
+        limit = "You've hit your limit · resets 5pm (America/Los_Angeles)"
+        for revision, (status, text) in enumerate(
+            (("idle", limit), ("working", limit), ("idle", "All done.")), start=1
+        ):
+            client.set_pane(
+                pane_id="w1:p1", terminal_id="t1", text=text, agent_status=status, revision=revision
+            )
+            engine.tick()
+            clock.advance(minutes=5)
+        clock.advance(hours=1)
+        engine.tick()
+        self.assertEqual(client.sent, [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_send_is_put_back_when_another_pane_could_not_be_read(self) -> None:
+        # The failed read ends the check before it gets to the pane that was briefly active.
+        clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(CLAUDE_CONFIG, client, now_fn=clock)
+
+        def show(status: str, other_revision: int) -> None:
+            client.set_pane(
+                pane_id="w1:p1", terminal_id="t1", text="other", revision=other_revision
+            )
+            client.set_pane(
+                pane_id="w1:p2",
+                terminal_id="t2",
+                text="You've hit your limit · resets 5pm (America/Los_Angeles)",
+                agent_status=status,
+            )
+
+        show("idle", 1)
+        engine.tick()
+        show("working", 2)
+        client.read_error_once = HerdrConnectionError("timed out")
+        with self.assertRaises(HerdrConnectionError):
+            engine.tick()
+        self.assertEqual(engine.pending_actions(), [])
+        show("idle", 2)
+        engine.tick()
+        self.assertEqual([a.pane_id for a in engine.pending_actions()], ["w1:p2"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_send_is_not_put_back_until_the_pane_is_idle(self) -> None:
+        # Without only_when_idle, working and blocked panes are scanned too.
+        clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        config = parse_config_text(
+            """
+            [[rules]]
+            id = "limit"
+            substring = "hit your limit"
+            timing = "parse_reset"
+            buffer_seconds = 0
+            only_when_idle = false
+            send = "continue"
+            """
+        )
+        engine = AutocmdEngine(config, client, now_fn=clock)
+
+        text = "You've hit your limit · resets 5pm (America/Los_Angeles)"
+        pending = []
+        for revision, status in enumerate(("idle", "working", "blocked", "idle"), start=1):
+            client.set_pane(
+                pane_id="w1:p1", terminal_id="t1", text=text, agent_status=status, revision=revision
+            )
+            engine.tick()
+            pending.append(len(engine.pending_actions()))
+            clock.advance(seconds=2)
+        self.assertEqual(pending, [1, 0, 0, 1])
+
+    # Bugs caught: 0, False positives: 0
+    def test_activity_ends_a_fixed_delay_for_good(self) -> None:
+        # Unlike a usage limit, an error can be over before the delay is.
+        clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        config = parse_config_text(
+            """
+            [[rules]]
+            id = "retry"
+            substring = "overloaded"
+            timing = "delay"
+            delay_seconds = 30
+            send = "continue"
+            """
+        )
+        engine = AutocmdEngine(config, client, now_fn=clock)
+
+        for revision, status in enumerate(("idle", "working", "idle"), start=1):
+            client.set_pane(
+                pane_id="w1:p1",
+                terminal_id="t1",
+                text="Error: overloaded",
+                agent_status=status,
+                revision=revision,
+            )
+            engine.tick()
+            clock.advance(seconds=5)
+        clock.advance(minutes=1)
+        engine.tick()
+        self.assertEqual(client.sent, [])
+
     # Bugs caught: 0, False positives: 1
     def test_blocked_pane_is_never_prompted(self) -> None:
         clock = FakeClock(datetime(2026, 12, 6, 16, 59, 0, tzinfo=LA_TZ))

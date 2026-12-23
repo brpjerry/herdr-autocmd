@@ -13,7 +13,7 @@ A simple, dependency-free [Herdr](https://herdr.dev) plugin that watches all pan
   - `immediate`: Fires immediately on match.
 - **Safe by default**:
   - Uses `agent.prompt` for detected AI agents (honoring bracketed paste and never typing into `blocked` approval dialogs) and `pane.send_input` for raw shell panes.
-  - Cancels a pending rule schedule automatically if you manually resume the pane (`working`) before the reset time.
+  - Cancels a pending rule schedule automatically if you manually resume the pane (`working`) before the reset time. If the pane goes idle again before the reset and still shows the limit message, the send is put back: a background agent that finishes or fails also makes the pane `working` for a moment.
   - Manual schedules survive activity and wait cleanly until the pane is no longer `working` or `blocked` (unless `--force` is passed).
   - Keeps a due send when Herdr is briefly unreachable and tries again on the next poll. If the request went out but no answer came back, it first checks whether the text already reached the pane.
   - Tracks panes by `terminal_id`, so scheduled actions follow panes moved across tabs or workspaces.
@@ -71,6 +71,7 @@ source = "recent_unwrapped"
 timing = "parse_reset"
 buffer_seconds = 60
 fallback_delay_seconds = 300
+max_wait_seconds = 18300
 cooldown_seconds = 60
 only_when_idle = true
 cancel_on_activity = true
@@ -92,12 +93,12 @@ send_mode = "auto"
 | `delay_seconds` | `0` | Wait duration when `timing = "delay"`. |
 | `buffer_seconds` | `60` | Extra seconds added after a parsed reset time. |
 | `fallback_delay_seconds` | *(none)* | Optional fallback delay if `parse_reset` cannot parse a time; omit to skip unparseable matches. |
-| `max_wait_seconds` | `86400` | Maximum allowed wait for a parsed reset time. |
+| `max_wait_seconds` | `86400` | Maximum allowed wait for a parsed reset time. A message whose reset is further away is ignored. The starter Claude rule uses `18300` (5 hours plus some slack), because an old "resets 1:50am" that is still on the screen would otherwise count as tomorrow's. It therefore also ignores a weekly limit that resets later than that. |
 | `cooldown_seconds` | `60` | Minimum seconds between two sends of the same rule to the same pane. A new message that appears during this time is picked up when it ends. |
 | `max_tries` | `7` | Give up after this many sends that did not help (see [Repeated errors](#repeated-errors)). `0` means no limit, which is the default for `timing = "immediate"`. |
 | `retry_waits_seconds` | `[60, 120, 300, 600, 1800, 3600]` | Minimum wait after the first send, the second send and so on before the rule tries again. The last value repeats if `max_tries` allows more. Default for `timing = "immediate"`: `[]` (no extra wait). |
 | `only_when_idle` | `true` | Avoid matching or firing while an agent is `working` or `blocked`. |
-| `cancel_on_activity` | `true` | Cancel a pending scheduled send if the pane becomes `working` first. |
+| `cancel_on_activity` | `true` | Cancel a pending scheduled send if the pane becomes `working` first. With `timing = "parse_reset"`, the send is put back if the pane goes idle before the reset and still shows the message. |
 | `send` | *(required)* | Text to submit (followed by Enter). Use `""` with `send_mode = "pane_input"` to press Enter only. |
 | `send_mode` | `"auto"` | `"auto"` (`agent.prompt` for agents, `pane.send_input` for raw panes), `"agent_prompt"`, or `"pane_input"`. |
 

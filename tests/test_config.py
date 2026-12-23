@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 import tempfile
 import unittest
+from zoneinfo import ZoneInfo
 
 from autocmd.config import ConfigError, ensure_config_file, load_config, parse_config_text
-from autocmd.engine import find_rule_match
+from autocmd.engine import compute_due_time, find_rule_match
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RULES = REPO_ROOT / "default_rules.toml"
+LA_TZ = ZoneInfo("America/Los_Angeles")
 
 
 class ConfigTests(unittest.TestCase):
@@ -75,6 +78,20 @@ class ConfigTests(unittest.TestCase):
                 "Error: NOT_FOUND (code 404): Requested entity was not found.",
             )
         )
+
+    # Bugs caught: 0, False positives: 0
+    def test_default_claude_rule_ignores_a_reset_time_that_already_passed(self) -> None:
+        # The message has no date. Read after the reset, it looks like tomorrow's.
+        rule = next(r for r in load_config(DEFAULT_RULES).rules if r.id == "claude-5h-limit")
+        text = "You've hit your 5-hour limit · resets 1:50am (America/Los_Angeles)"
+        due_at = datetime(2026, 12, 22, 1, 51, tzinfo=LA_TZ)
+        for now, expected in (
+            (datetime(2026, 12, 21, 20, 50, tzinfo=LA_TZ), due_at),  # The full 5 hours before.
+            (datetime(2026, 12, 22, 0, 23, tzinfo=LA_TZ), due_at),
+            (datetime(2026, 12, 22, 11, 32, tzinfo=LA_TZ), None),
+        ):
+            with self.subTest(now=now):
+                self.assertEqual(compute_due_time(rule, text, now)[0], expected)
 
     # Bugs caught: 0, False positives: 0
     def test_ensure_config_file_seeds_once_and_preserves_edits(self) -> None:

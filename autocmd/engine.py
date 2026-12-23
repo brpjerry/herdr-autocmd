@@ -89,6 +89,8 @@ class RulePaneState:
     # The match a cooldown is holding back, and when it was first seen.
     held_snippet: str = ""
     held_since: datetime | None = None
+    # The send that activity cancelled, kept in case the pane goes idle again before it is due.
+    interrupted: ScheduledAction | None = None
 
 
 def find_rule_match(rule: Rule, text: str) -> MatchResult | None:
@@ -455,6 +457,9 @@ class AutocmdEngine:
                 and pane.agent_status == "working"
             ):
                 self._pending.pop(key, None)
+                self._rule_state.setdefault(key, RulePaneState()).interrupted = action
+                # Look at the pane again even if this check ends before it gets there.
+                self._last_pane_signature.pop(pane.terminal_id, None)
                 self._record_event(
                     "cancelled",
                     rule_id=action.rule_id,
@@ -604,6 +609,7 @@ class AutocmdEngine:
             match = find_rule_match(rule, text)
 
             if match is None:
+                state.interrupted = None
                 state.held_since = None
                 state.handled_current_match = False
                 state.last_match_count = 0
@@ -633,11 +639,13 @@ class AutocmdEngine:
                     state.last_match_count = min(
                         state.last_match_count, match.match_count
                     )
+                self._restore_interrupted(pane, rule, state, current)
                 continue
 
             sent_count_before = (
                 text[: match.match_start].count(rule.send) if rule.send else 0
             )
+            state.interrupted = None
             state.handled_current_match = True
             state.last_matched_snippet = match.snippet
             state.last_match_count = match.match_count
@@ -710,6 +718,33 @@ class AutocmdEngine:
                     f"Autocmd scheduled ({rule.id})",
                     f"Will send {rule.send!r} to {pane.pane_id} at {due_str}",
                 )
+
+    def _restore_interrupted(
+        self, pane: PaneSnapshot, rule: Rule, state: RulePaneState, current: datetime
+    ) -> None:
+        """Put back a send that activity cancelled if the pane still shows the limit message.
+
+        Activity before the reset does not have to mean that someone resumed the agent. When a
+        background agent finishes or fails, it wakes the session, which hits the limit again.
+        Errors that a fixed delay waits for can be over by then, so those sends stay cancelled.
+        """
+        if state.interrupted is None or pane.agent_status in ("working", "blocked"):
+            return
+        action, state.interrupted = state.interrupted, None
+        if rule.timing != "parse_reset" or action.due_at <= current:
+            return
+        action.pane_id = pane.pane_id
+        self._pending[(pane.terminal_id, rule.id)] = action
+        # No notification: this can happen many times, and the announced time still holds.
+        self._record_event(
+            "restored",
+            rule_id=rule.id,
+            pane_id=pane.pane_id,
+            detail=(
+                f"pane went idle again before the reset; {action.send!r} is still due "
+                f"{format_local_datetime(action.due_at)}"
+            ),
+        )
 
     def _give_up(self, pane: PaneSnapshot, rule: Rule, tries: int) -> None:
         after = "1 try" if tries == 1 else f"{tries} tries"
