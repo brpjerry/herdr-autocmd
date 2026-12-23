@@ -479,6 +479,7 @@ class WatcherLifecycleTests(unittest.TestCase):
     # Bugs caught: 0, False positives: 0
     def test_a_bad_edit_of_the_rules_keeps_the_previous_ones_and_shows_in_the_status(self) -> None:
         paths = make_paths(self.base, poll_interval=0.2)
+        os.utime(paths.rules_path, (1, 1))  # The edit is noticed by a changed file time.
         server = MockHerdrSocketServer(paths.socket_path)
         server.panes = [IDLE_TRIGGER_PANE]
         server.start()

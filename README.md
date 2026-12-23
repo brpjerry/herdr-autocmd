@@ -102,7 +102,7 @@ send_mode = "auto"
 | `send` | *(required)* | Text to submit (followed by Enter). Use `""` with `send_mode = "pane_input"` to press Enter only. |
 | `send_mode` | `"auto"` | `"auto"` (`agent.prompt` for agents, `pane.send_input` for raw panes), `"agent_prompt"`, or `"pane_input"`. |
 
-All times are in seconds, up to one year (`31536000`). `inf`, `nan` and larger numbers are refused. If a changed `rules.toml` has an error, the watcher keeps the previous rules, and `status` shows what is wrong.
+All times are in seconds, up to one year (`31536000`). `inf`, `nan` and larger numbers are refused. If `rules.toml` has an error, `status` shows what is wrong. After a faulty edit, the watcher keeps the previous rules. If it starts with a faulty file, no rules run until the file is corrected.
 
 ### Repeated errors
 

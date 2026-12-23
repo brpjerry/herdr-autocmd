@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 import unittest
 from zoneinfo import ZoneInfo
@@ -721,14 +722,11 @@ class EngineTests(unittest.TestCase):
         )
         clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
         client = FakeHerdrClient()
-
-        def fail(title: str, body: str | None = None) -> None:
-            raise ValueError("unexpected answer")
-
-        client.show_notification = fail
-        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        # The end of this cooldown cannot be computed. rules.toml does not accept it.
+        endless = replace(cfg.rules[0], cooldown_seconds=float("inf"))
+        engine = AutocmdEngine(replace(cfg, rules=(endless,)), client, now_fn=clock)
         client.set_pane(pane_id="w1:p1", terminal_id="t1", text="LIMIT")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(OverflowError):
             engine.tick()
         engine.tick()
         self.assertEqual(len(client.sent), 1)
