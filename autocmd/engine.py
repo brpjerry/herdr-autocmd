@@ -89,6 +89,8 @@ class RulePaneState:
     sent_lines_below_match: Counter[str] = field(default_factory=Counter)
     # The last handled match and the lines above it, as last seen, from the bottom up.
     lines_up_from_match: list[str] = field(default_factory=list)
+    # How many lines stood below that match at first. If they go away, as many can appear above.
+    lines_below_match: int = 0
     # Lines with our text that showed up below the last handled match.
     answer_lines: Counter[str] = field(default_factory=Counter)
     cooldown_until: datetime | None = None
@@ -180,12 +182,13 @@ def _lines_up_from(match: MatchResult, text: str) -> list[str]:
     return [line for line in lines if line]
 
 
-def _is_another_prompt(before: list[str], now: list[str]) -> bool:
+def _is_another_prompt(before: list[str], now: list[str], lines_below: int) -> bool:
     """Whether a matched line is a different one than before, although its text is the same.
 
-    Both lists come from _lines_up_from. While a prompt waits, output below it can move it up and
-    some lines above it can change. A new prompt has the earlier one above it, or if that one
-    scrolled out, nothing but new lines.
+    Both lists come from _lines_up_from, and lines_below is the number of lines below the earlier
+    prompt at first. While a prompt waits, output below it can move it up and some lines above it
+    can change. A new prompt has the earlier one above it, or if that one scrolled out, nothing
+    but new lines.
     """
 
     def same_from(start: int) -> int:
@@ -210,12 +213,15 @@ def _is_another_prompt(before: list[str], now: list[str]) -> bool:
     old, new = before[same:], now[same:]
     if len(new) < 6 or 2 * sum(a == b for a, b in zip(old, new)) >= len(new):
         return False
+    if len(old) < 3 and len(now) - len(before) <= lines_below:
+        return False  # The lines further up were only out of view before.
 
     def groups_of_three(lines: list[str]) -> set[tuple[str, str, str]]:
         """Single lines such as "OK" repeat by chance, three in a row hardly do."""
         return set(zip(lines, lines[1:], lines[2:]))
 
-    return groups_of_three(new).isdisjoint(groups_of_three(old))
+    # Older prompts further up have the same heading.
+    return groups_of_three(new) & groups_of_three(old) <= groups_of_three(now[:same])
 
 
 def compute_due_time(
@@ -803,6 +809,7 @@ class AutocmdEngine:
         state.last_sent_count_before_match = sent_count_before
         state.sent_lines_below_match = _lines_with(rule.send, text[match.match_end :])
         state.lines_up_from_match = _lines_up_from(match, text)
+        state.lines_below_match = text.count("\n", match.match_end)
         state.answer_lines = Counter()
         state.answered_last_match = False
 
@@ -947,7 +954,9 @@ class AutocmdEngine:
                 # The answer was below the earlier prompt. If it is above this one, this one is new.
                 if state.answer_lines <= _lines_with(rule.send, text[: match.match_start]):
                     return True
-            return _is_another_prompt(state.lines_up_from_match, _lines_up_from(match, text))
+            return _is_another_prompt(
+                state.lines_up_from_match, _lines_up_from(match, text), state.lines_below_match
+            )
 
         return False
 

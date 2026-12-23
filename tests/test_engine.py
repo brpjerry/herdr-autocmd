@@ -1548,25 +1548,29 @@ class EngineTests(unittest.TestCase):
             for pushed_by in range(1, 25):
                 with self.subTest(send=send, pushed_by=pushed_by):
                     pushed_up = first + [f"output {i}" for i in range(pushed_by)]
-                    screens = ["\n".join(s) for s in (first, pushed_up, first)]
-                    self.assertEqual(self._answers_to(screens, send=send), [1, 1, 1])
+                    for shown in ([first, pushed_up, first], [pushed_up, first, first]):
+                        screens = ["\n".join(lines) for lines in shown]
+                        self.assertEqual(self._answers_to(screens, send=send), [1, 1, 1])
 
     # Bugs caught: 0, False positives: 0
-    def test_a_new_prompt_with_the_same_lines_above_it_is_answered(self) -> None:
-        above = [f"line {i}" for i in range(30)]
+    def test_prompts_below_the_same_heading_are_each_answered(self) -> None:
         for heading in (["---", "Ready"], ["---", "Options", "a) one", "b) two", "Ready"]):
-            for distance in range(1, 31):
-                with self.subTest(heading=heading, distance=distance):
-                    first = above + heading + ["Press Enter to continue"]
-                    in_between = first + [f"output {i}" for i in range(distance)]
-                    second = in_between + heading + ["Press Enter to continue"]
-                    # This program does not show what was typed.
-                    for shown, expected in (
-                        ([first, second], [1, 2]),
-                        ([first, in_between, second], [1, 1, 2]),
-                    ):
-                        screens = ["\n".join(lines) for lines in shown]
-                        self.assertEqual(self._answers_to(screens, send="y"), expected)
+            for earlier_lines in (["$ ./install.sh"], [f"line {i}" for i in range(30)]):
+                for distance in range(1, 31):
+                    with self.subTest(heading=heading, earlier=earlier_lines[0], distance=distance):
+                        text = list(earlier_lines)
+                        at_prompts, with_looks_between = [], []
+                        for prompt in range(5):
+                            text += heading + ["Press Enter to continue"]
+                            at_prompts.append("\n".join(text))
+                            text += [f"step {prompt}, line {i}" for i in range(distance)]
+                            with_looks_between += [at_prompts[-1], "\n".join(text)]
+                        # This program does not show what was typed.
+                        self.assertEqual(self._answers_to(at_prompts, send="y"), [1, 2, 3, 4, 5])
+                        self.assertEqual(
+                            self._answers_to(with_looks_between, send="y"),
+                            [1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
+                        )
 
     # Bugs caught: 0, False positives: 0
     def test_an_identical_prompt_during_the_cooldown_is_answered_once_it_ends(self) -> None:
