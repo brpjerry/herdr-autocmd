@@ -6,6 +6,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import logging
+import re
 from typing import Any, Callable
 
 from .config import Config, Rule
@@ -88,6 +89,12 @@ class RulePaneState:
     last_sent_count_before_match: int = 0
     # Lines below the last handled match that already contained our text, such as a hint.
     sent_lines_below_match: Counter[str] = field(default_factory=Counter)
+    # The last handled match and the lines above it, as last seen, from the bottom up.
+    lines_up_from_match: list[str] = field(default_factory=list)
+    # How many lines stood below that match at first. If they go away, as many can appear above.
+    lines_below_match: int = 0
+    # Lines with our text that showed up below the last handled match.
+    answer_lines: Counter[str] = field(default_factory=Counter)
     cooldown_until: datetime | None = None
     last_sent_text: str | None = None
     last_fired_at: datetime | None = None
@@ -151,12 +158,80 @@ def find_rule_match(rule: Rule, text: str) -> MatchResult | None:
     )
 
 
+def _count_sent(sent: str, text: str) -> int:
+    """Count what was sent in a text, but not inside longer words, such as "r" in "error"."""
+    start = r"\b" if re.match(r"\w", sent) else ""
+    end = r"\b" if re.search(r"\w\Z", sent) else ""
+    return len(re.findall(start + re.escape(sent) + end, text))
+
+
 def _lines_with(sent: str, text: str) -> Counter[str]:
-    """Count the lines of text that contain what was sent (its first line, if it has several)."""
+    """Count the lines of text that contain what was sent (its first line, if it has several).
+
+    Enter alone has no text of its own, so then every line counts.
+    """
     first_line = sent.strip().partition("\n")[0]
-    if not first_line:
-        return Counter()
-    return Counter(line.strip() for line in text.splitlines() if first_line in line)
+    return Counter(
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and (not first_line or _count_sent(first_line, line))
+    )
+
+
+def _lines_up_from(match: MatchResult, text: str) -> list[str]:
+    """The matched line and the lines above it without empty ones, from the bottom up."""
+    lines = [" ".join(line.split()) for line in reversed(text[: match.match_end].splitlines())]
+    return [line for line in lines if line]
+
+
+def _is_another_prompt(before: list[str], now: list[str], lines_gone: int) -> bool:
+    """Whether a matched line is a different one than before, although its text is the same.
+
+    Both lists come from _lines_up_from, and lines_gone says how many fewer lines are below the
+    prompt than at first. While a prompt waits, output below it can move it up and some lines
+    above it can change. A new prompt has the earlier one above it, or if that one scrolled out,
+    nothing but new lines.
+    """
+
+    def same_from(start: int) -> int:
+        """How many lines are as before if the earlier prompt is at this line now."""
+        count = 0
+        while (
+            count < min(len(now) - start, len(before)) and now[start + count] == before[count]
+        ):
+            count += 1
+        return count
+
+    same = same_from(0)
+    if same == len(now):
+        return False
+    for start in range(1, len(now) - 2):
+        # Every prompt can have the same few lines above it, so only a longer match counts.
+        if same_from(start) == min(len(now) - start, len(before)) > max(same, 2):
+            return True
+
+    # The lines right above can be a heading that every prompt has, so look at those further up.
+    old, new = before[same:], now[same:]
+    if len(new) < 6:
+        return False  # On a nearly empty screen, an updated line looks the same as a new prompt.
+    if len(old) < 3:
+        # Either these lines are new, or they were out of view at first.
+        return len(now) - len(before) > lines_gone
+    if 2 * sum(a == b for a, b in zip(old, new)) >= min(len(old), len(new)):
+        return False
+
+    def groups_of_three(lines: list[str]) -> set[tuple[str, str, str]]:
+        """Single lines such as "OK" repeat by chance, three in a row hardly do."""
+        return set(zip(lines, lines[1:], lines[2:]))
+
+    # If lines were added or removed right above a waiting prompt, the others only moved.
+    shared = groups_of_three(old) & groups_of_three(new)
+    old_near, new_near = groups_of_three(old[:6]), groups_of_three(new[:6])
+    if 3 * len(shared) >= max(len(old), len(new)) or old_near & new_near:
+        return False
+    # Fewer shared lines count only close to the prompt, and only if they are not its heading:
+    # those further up can belong to older prompts.
+    return shared & (old_near | new_near) <= groups_of_three(now[:same])
 
 
 def compute_due_time(
@@ -649,7 +724,7 @@ class AutocmdEngine:
         old_end = old_message.match_end if old_message else len(before)
 
         def typed_in(text: str) -> int:
-            return " ".join(text.split()).count(" ".join(action.send.split()))
+            return _count_sent(" ".join(action.send.split()), " ".join(text.split()))
 
         # The total can stay the same when an older copy scrolled out, so also count below the
         # message.
@@ -712,6 +787,8 @@ class AutocmdEngine:
             state.last_match_count = 0
             state.last_sent_count_before_match = 0
             state.sent_lines_below_match = Counter()
+            state.lines_up_from_match = []
+            state.answer_lines = Counter()
             return
 
         is_new = self._is_new_match(rule, state, match, text)
@@ -736,11 +813,17 @@ class AutocmdEngine:
                 state.last_match_count = min(
                     state.last_match_count, match.match_count
                 )
+                # Output below may have pushed the upper lines out for a moment. Keep those.
+                lines_up = _lines_up_from(match, text)
+                state.lines_up_from_match[: len(lines_up)] = lines_up
+                if state.answered_last_match:
+                    below = _lines_with(rule.send, text[match.match_end :])
+                    state.answer_lines = below - state.sent_lines_below_match
             self._restore_interrupted(pane, rule, state, current)
             return
 
         sent_count_before = (
-            text[: match.match_start].count(rule.send) if rule.send else 0
+            _count_sent(rule.send, text[: match.match_start]) if rule.send else 0
         )
         state.interrupted = None
         state.handled_current_match = True
@@ -748,6 +831,9 @@ class AutocmdEngine:
         state.last_match_count = match.match_count
         state.last_sent_count_before_match = sent_count_before
         state.sent_lines_below_match = _lines_with(rule.send, text[match.match_end :])
+        state.lines_up_from_match = _lines_up_from(match, text)
+        state.lines_below_match = text.count("\n", match.match_end)
+        state.answer_lines = Counter()
         state.answered_last_match = False
 
         if state.last_fired_at is not None and current > state.last_fired_at + timedelta(
@@ -874,7 +960,7 @@ class AutocmdEngine:
         # If we already fired and a NEW occurrence of our sent text now appears ABOVE
         # the bottom-most match (more times than before we fired), a fresh match arrived.
         if state.last_sent_text and state.last_fired_at is not None:
-            sent_count_before = text[: match.match_start].count(state.last_sent_text)
+            sent_count_before = _count_sent(state.last_sent_text, text[: match.match_start])
             if sent_count_before > state.last_sent_count_before_match:
                 return True
             # The counts stop growing once older lines scroll out of the lines we read. If our
@@ -883,6 +969,19 @@ class AutocmdEngine:
             if rule.max_tries and state.answered_last_match and sent_count_before:
                 below = _lines_with(state.last_sent_text, text[match.match_end :])
                 return not below - state.sent_lines_below_match
+
+        # Programs repeat their prompts word for word, and the counts above stay the same when an
+        # older prompt scrolls out as a new one appears.
+        if rule.timing == "immediate":
+            if state.answer_lines and not text[match.match_end :].strip():
+                # The answer was below the earlier prompt. If it is above this one, this one is new.
+                if state.answer_lines <= _lines_with(rule.send, text[: match.match_start]):
+                    return True
+            return _is_another_prompt(
+                state.lines_up_from_match,
+                _lines_up_from(match, text),
+                lines_gone=state.lines_below_match - text.count("\n", match.match_end),
+            )
 
         return False
 
