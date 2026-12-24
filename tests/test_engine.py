@@ -8,7 +8,7 @@ import unittest
 from zoneinfo import ZoneInfo
 
 from autocmd.config import parse_config_text
-from autocmd.engine import AutocmdEngine
+from autocmd.engine import SEND_RETRY_SECONDS, SEND_TRIES, AutocmdEngine
 from autocmd.herdr_client import (
     HerdrApiError,
     HerdrConnectionError,
@@ -27,7 +27,8 @@ class FakeHerdrClient:
         self.read_calls: list[str] = []
         self.sent: list[tuple[str, str, str]] = []  # (method, pane_id, text)
         self.notifications: list[tuple[str, str | None]] = []
-        self.prompt_error: HerdrApiError | None = None
+        self.prompt_error: Exception | None = None
+        self.prompt_tries = 0
         # Raised by the next send only, then cleared. With request_sent=True the answer was
         # lost after the request went out; text_typed says whether Herdr typed it anyway.
         self.connection_error_once: HerdrConnectionError | None = None
@@ -79,6 +80,7 @@ class FakeHerdrClient:
         return PaneReadSnapshot(pane_id=pane_id, text=text, revision=1, source=source)
 
     def prompt_agent(self, pane_id: str, text: str) -> dict:
+        self.prompt_tries += 1
         if self.prompt_error is not None:
             raise self.prompt_error
         self._fail_once(pane_id, text)
@@ -402,6 +404,8 @@ class EngineTests(unittest.TestCase):
         engine.tick()
         self.assertEqual(engine.pending_actions(), [])
         self.assertEqual(client.sent, [])
+        # The send was announced, so say that it did not happen.
+        self.assertIn("Not sent: 'continue'", str(client.notifications[-1][1]))
 
     # Bugs caught: 0, False positives: 0
     def test_agent_blocked_api_error_does_not_fallback_to_raw_pane_input(self) -> None:
@@ -532,6 +536,7 @@ class EngineTests(unittest.TestCase):
                 last_event = engine.recent_events()[-1]
                 self.assertEqual(last_event["kind"], "cancelled")
                 self.assertIn("instead of claude", last_event["detail"])
+                self.assertIn("Not sent: 'continue'", str(client.notifications[-1][1]))
 
                 # An agent started later is not the one that was waiting for the reset.
                 client.set_pane(pane_id="w1:p1", terminal_id="t1", text=limit, revision=3)
@@ -996,7 +1001,7 @@ class EngineTests(unittest.TestCase):
             engine.tick()
         self.assertEqual(client.sent, [("agent.prompt", "w1:p1", "continue")])
 
-    # Bugs caught: 0, False positives: 0
+    # Bugs caught: 0, False positives: 1
     def test_scheduled_commands_keep_their_order_when_one_fails_unexpectedly(self) -> None:
         clock = FakeClock(datetime(2026, 12, 6, 10, 0, 0, tzinfo=LA_TZ))
         client = FakeHerdrClient()
@@ -1030,10 +1035,16 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(client.sent, [("pane.send_input", "w1:p2", "ls")])
         self.assertIsNone(engine.next_due_seconds())
 
+        # The second command also waits while the first one is not tried again yet.
+        clock.advance(seconds=2)
+        engine.tick()
+        self.assertEqual(len(client.sent), 1)
+
+        clock.advance(seconds=SEND_RETRY_SECONDS)
         engine.tick()
         self.assertEqual([text for _, _, text in client.sent], ["ls", "cd project", "make deploy"])
 
-    # Bugs caught: 0, False positives: 0
+    # Bugs caught: 0, False positives: 1
     def test_a_due_send_that_fails_unexpectedly_does_not_block_the_others(self) -> None:
         clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
         client = FakeHerdrClient()
@@ -1042,14 +1053,14 @@ class EngineTests(unittest.TestCase):
         for name in ("bad", "good"):
             client.set_pane(pane_id=f"w1:{name}", terminal_id=name, text=text)
         engine.tick()
-        real_prompt = client.prompt_agent
+        real_read = client.read_pane
 
-        def prompt(pane_id: str, text: str) -> dict:
+        def read(pane_id: str, source: str, lines: int) -> PaneReadSnapshot:
             if pane_id == "w1:bad":
                 raise ValueError("unexpected answer")
-            return real_prompt(pane_id, text)
+            return real_read(pane_id, source, lines)
 
-        client.prompt_agent = prompt
+        client.read_pane = read
         client.set_pane(pane_id="w1:new", terminal_id="new", text=text.replace("5pm", "6pm"))
         clock.advance(hours=1, seconds=30)
         with self.assertLogs("herdr_autocmd", "ERROR") as logs:
@@ -1059,6 +1070,176 @@ class EngineTests(unittest.TestCase):
         self.assertEqual([a.pane_id for a in engine.pending_actions()], ["w1:bad", "w1:new"])
         # The failing send must not make the watcher poll faster than normal.
         self.assertGreater(engine.next_due_seconds(), 60)
+
+    def _due_send(
+        self, kind: str
+    ) -> tuple[AutocmdEngine, FakeClock, FakeHerdrClient, list[str]]:
+        """A "continue" for a Claude pane that is due now, from a rule or a manual schedule.
+
+        The list collects the manual schedules that are done.
+        """
+        clock = FakeClock(datetime(2026, 12, 6, 16, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        done: list[str] = []
+        limit = "You've hit your limit · resets 5pm (America/Los_Angeles)\n> "
+        client.set_pane(pane_id="w1:p1", terminal_id="t1", text=limit)
+        engine = AutocmdEngine(
+            CLAUDE_CONFIG if kind == "rule" else parse_config_text("rules = []\n"),
+            client,
+            now_fn=clock,
+            on_manual_schedule_done=done.append,
+        )
+        if kind == "schedule":
+            due_at = clock() + timedelta(hours=1)
+            engine.sync_manual_schedules(
+                [
+                    ManualSchedule(
+                        id="sched-1",
+                        pane_id="w1:p1",
+                        terminal_id="t1",
+                        send="continue",
+                        send_mode="auto",
+                        due_at=due_at,
+                        created_at=clock(),
+                        agent_kind="claude",
+                    )
+                ]
+            )
+        engine.tick()
+        client.notifications.clear()
+        clock.advance(hours=1, seconds=30)
+        return engine, clock, client, done
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_send_waits_for_an_agent_that_is_not_ready(self) -> None:
+        for kind in ("rule", "schedule"):
+            for code in ("agent_not_ready", "agent_not_found"):
+                with self.subTest(kind=kind, code=code):
+                    engine, clock, client, done = self._due_send(kind)
+                    client.prompt_error = HerdrApiError(code, "refused")
+                    for _ in range(60):  # Two minutes of checks.
+                        engine.tick()
+                        clock.advance(seconds=2)
+                    self.assertEqual((client.sent, client.notifications), ([], []))
+                    self.assertLessEqual(client.prompt_tries, 5)
+
+                    client.prompt_error = None
+                    for _ in range(60):
+                        engine.tick()
+                        clock.advance(seconds=2)
+                    self.assertEqual(client.sent, [("agent.prompt", "w1:p1", "continue")])
+                    self.assertEqual(done, ["sched-1"] if kind == "schedule" else [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_text_that_cannot_be_sent_is_given_up_with_a_notice(self) -> None:
+        # (error, whether reading the pane fails instead of the prompt, expected prompts). After
+        # the errors with one prompt, the text may already have reached the pane.
+        for error, reading_fails, prompts in (
+            (HerdrApiError("agent_not_ready", "still starting"), False, SEND_TRIES),
+            (HerdrApiError("agent_prompt_failed", "pty actor closed"), False, 1),
+            (HerdrApiError("timeout", "submission timed out"), False, 1),
+            (AttributeError("unexpected answer"), False, 1),
+            (KeyError("read"), True, 0),
+        ):
+            for kind in ("rule", "schedule"):
+                with self.subTest(error=error, kind=kind), self.assertLogs("herdr_autocmd"):
+                    engine, clock, client, done = self._due_send(kind)
+                    if reading_fails:
+                        reads: list[str] = []
+
+                        def read(pane_id: str, source: str, lines: int) -> PaneReadSnapshot:
+                            reads.append(pane_id)
+                            raise error
+
+                        client.read_pane = read
+                    else:
+                        client.prompt_error = error
+                    for _ in range(300):  # Ten minutes of checks.
+                        engine.tick()
+                        clock.advance(seconds=2)
+                    self.assertEqual((client.prompt_tries, client.sent), (prompts, []))
+                    if reading_fails and kind == "schedule":
+                        self.assertEqual(len(reads), SEND_TRIES)
+                    self.assertEqual(engine.pending_actions(), [])
+                    self.assertEqual(done, ["sched-1"] if kind == "schedule" else [])
+                    self.assertEqual(len(client.notifications), 1)
+                    title, body = client.notifications[0]
+                    self.assertIn("gave up", title)
+                    self.assertIn("Could not send 'continue' to w1:p1", str(body))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_text_that_never_gets_an_answer_is_not_sent_over_and_over(self) -> None:
+        # The program in the pane hangs. It could read every copy once it runs again.
+        for kind in ("rule", "schedule"):
+            with self.subTest(kind=kind):
+                engine, clock, client, done = self._due_send(kind)
+                client.prompt_error = HerdrConnectionError("timed out", request_sent=True)
+                for _ in range(300):
+                    try:
+                        engine.tick()
+                    except HerdrConnectionError:
+                        pass
+                    clock.advance(seconds=2)
+                self.assertEqual(client.prompt_tries, 2)
+                self.assertEqual(engine.pending_actions(), [])
+                self.assertEqual(done, ["sched-1"] if kind == "schedule" else [])
+                self.assertEqual([title for title, _ in client.notifications], [
+                    f"Autocmd gave up ({'claude-5h-limit' if kind == 'rule' else 'schedule:sched-1'})"
+                ])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_rule_does_not_try_again_once_its_message_was_dealt_with(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "go-on"
+            substring = "Go on?"
+            timing = "immediate"
+            only_when_idle = false
+            send = "yes"
+            """
+        )
+        for name, later, expected in (
+            ("unchanged", "Go on?\n> \n9:00 AM", 1),
+            ("a clock went on", "Go on?\n> \n9:01 AM", 1),
+            ("answered by hand", "Go on?\n> yes\nDelete all files?\n> \n9:01 AM", 0),
+            ("cleared", "> \n9:01 AM", 0),
+        ):
+            with self.subTest(name):
+                clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+                client = FakeHerdrClient()
+                engine = AutocmdEngine(cfg, client, now_fn=clock)
+                client.set_pane(pane_id="w1:p1", terminal_id="t1", text="Go on?\n> \n9:00 AM")
+                client.prompt_error = HerdrApiError("agent_not_ready", "still starting")
+                engine.tick()
+                client.prompt_error = None
+                client.set_pane(pane_id="w1:p1", terminal_id="t1", text=later, revision=2)
+                for _ in range(60):
+                    clock.advance(seconds=2)
+                    engine.tick()
+                self.assertEqual(len(client.sent), expected)
+                self.assertEqual(engine.pending_actions(), [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_message_that_appears_while_a_send_is_tried_again_is_not_missed(self) -> None:
+        engine, clock, client, _ = self._due_send("rule")
+        client.prompt_error = HerdrApiError("agent_not_ready", "still starting")
+        engine.tick()
+        client.prompt_error = None
+        client.set_pane(
+            pane_id="w1:p1",
+            terminal_id="t1",
+            text="You've hit your limit · resets 9pm (America/Los_Angeles)\n> ",
+            revision=2,
+        )
+        for _ in range(60):
+            clock.advance(seconds=2)
+            engine.tick()
+        self.assertEqual(client.sent, [])
+        self.assertEqual(
+            [a.due_at for a in engine.pending_actions()],
+            [datetime(2026, 12, 6, 21, 0, 30, tzinfo=LA_TZ)],
+        )
 
     # Bugs caught: 0, False positives: 0
     def test_a_limit_with_an_impossible_timezone_is_scheduled_in_local_time(self) -> None:
