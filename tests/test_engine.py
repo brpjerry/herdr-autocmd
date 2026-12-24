@@ -1989,13 +1989,16 @@ class EngineTests(unittest.TestCase):
                         screens.append("\n".join(text))
                         expected += [number + 1] * 3
                     self.assertEqual(self._answers_to(screens, send="yes"), expected)
-                    # Without a look between prompts that are 2 to 20 lines apart, some stay
-                    # without an answer once older ones scroll out. None may get two.
-                    answers = self._answers_to(screens[::3], send="yes")
+                    # Here, the answers show up only together with the next prompt. Then those
+                    # that are 2 to 20 lines apart can stay without an answer once older ones
+                    # scroll out. None may get two.
+                    twice = [screen for screen in screens[::3] for _ in range(2)]
+                    answers = self._answers_to(twice, send="yes")
+                    self.assertEqual(answers[::2], answers[1::2])
                     if distance in range(2, 21):
-                        self.assertTrue(all(n <= i for i, n in enumerate(answers, 1)), answers)
+                        self.assertEqual(answers[:4], [1, 1, 2, 2])
                     else:
-                        self.assertEqual(answers, list(range(1, 13)))
+                        self.assertEqual(answers[::2], list(range(1, 13)))
 
     # Bugs caught: 0, False positives: 0
     def test_a_prompt_answered_by_hand_during_the_cooldown_gets_no_answer(self) -> None:
@@ -2005,6 +2008,14 @@ class EngineTests(unittest.TestCase):
                 first = f"{prompt} y\nstep 1\n{second}"
                 screens = [prompt, first] + [f"{first} y\nstep 2"] * 5
                 self.assertEqual(self._answers_to(screens, send="y", seconds=4), [1] * 7)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_prompt_that_waited_for_the_cooldown_does_not_hide_later_ones(self) -> None:
+        prompt = "Press Enter to continue"
+        screens = [f"Step 1: {prompt}"] + [prompt] * 5 + [f"Step 2: {prompt}"] * 4
+        screens += [f"{prompt} recording"]
+        answers = self._answers_to(screens, send="r", seconds=4)
+        self.assertEqual(answers, [1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4])
 
     # Bugs caught: 0, False positives: 0
     def test_a_prompt_answered_by_hand_stays_answered_after_the_agent_worked(self) -> None:

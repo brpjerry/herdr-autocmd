@@ -879,6 +879,7 @@ class AutocmdEngine:
         if state.held_since is not None and state.held_snippet == match.snippet:
             seen_at = state.held_since
         state.held_since = None
+        state.held_snippet = ""
 
         if not is_new:
             prompt = state.last_matched_snippet
