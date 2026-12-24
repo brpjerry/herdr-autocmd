@@ -879,7 +879,6 @@ class AutocmdEngine:
         if state.held_since is not None and state.held_snippet == match.snippet:
             seen_at = state.held_since
         state.held_since = None
-        state.held_snippet = ""
 
         if not is_new:
             prompt = state.last_matched_snippet
@@ -903,6 +902,7 @@ class AutocmdEngine:
             _count_sent(rule.send, text[: match.match_start]) if rule.send else 0
         )
         state.interrupted = None
+        state.held_snippet = ""
         state.handled_current_match = True
         state.last_matched_snippet = match.snippet
         state.last_match_count = match.match_count

@@ -2008,6 +2008,9 @@ class EngineTests(unittest.TestCase):
                 first = f"{prompt} y\nstep 1\n{second}"
                 screens = [prompt, first] + [f"{first} y\nstep 2"] * 5
                 self.assertEqual(self._answers_to(screens, send="y", seconds=4), [1] * 7)
+                # For a moment, a redraw shows only the first prompt.
+                screens[2:4] = [f"{prompt} y"]
+                self.assertEqual(self._answers_to(screens, send="y", seconds=4), [1] * 6)
 
     # Bugs caught: 0, False positives: 0
     def test_a_prompt_that_waited_for_the_cooldown_does_not_hide_later_ones(self) -> None:
