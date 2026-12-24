@@ -252,19 +252,18 @@ def _is_another_prompt(before: list[str], now: list[str], lines_gone: int) -> bo
     return shared & (old_near | new_near) <= groups_of_three(now[:same])
 
 
-def _left_behind(rule: Rule, before: str, now: str) -> bool:
-    """Whether a rule's message is gone, or something new follows it, such as the same message.
+def _is_replaced(
+    rule: Rule, before: str, old: MatchResult, now: str, new: MatchResult, lines_gone: int
+) -> bool:
+    """Whether a message is another one than before, although its text is the same."""
 
-    Then someone may have dealt with it, and the rule's text would go to whatever came next.
-    """
-    old, new = find_rule_match(rule, before), find_rule_match(rule, now)
-    if old is None:
-        return now != before
-    if new is None or new.snippet != old.snippet or new.match_count > old.match_count:
-        return True
-    lines_gone = before.count("\n", old.match_end) - now.count("\n", new.match_end)
-    return lines_gone < 0 or _is_another_prompt(
-        _lines_up_from(old, before), _lines_up_from(new, now), lines_gone
+    def answers_above(text: str, match: MatchResult) -> int:
+        return _count_sent(rule.send, text[: match.match_start]) if rule.send else 0
+
+    return (
+        new.match_count > old.match_count
+        or answers_above(now, new) > answers_above(before, old)
+        or _is_another_prompt(_lines_up_from(old, before), _lines_up_from(new, now), lines_gone)
     )
 
 
@@ -625,7 +624,7 @@ class AutocmdEngine:
             if action.failed_tries:
                 self._notify(
                     f"Autocmd canceled ({action.rule_id})",
-                    f"{pane.pane_id} became active. Not sent: {action.send!r}",
+                    f"{pane.pane_id} became active. Gave up sending {action.send!r}.",
                 )
             return
 
@@ -1070,7 +1069,7 @@ class AutocmdEngine:
                 )
                 self._notify(
                     f"Autocmd canceled ({action.rule_id})",
-                    f"{pane.pane_id} moved on. Not sent: {action.send!r}",
+                    f"{pane.pane_id} moved on. Gave up sending {action.send!r}.",
                 )
                 return
             send_started = True
@@ -1123,14 +1122,34 @@ class AutocmdEngine:
         self._mark_sent(pane, action, current, f"via {used_method}")
 
     def _pane_moved_on(self, action: ScheduledAction, text: str | None) -> bool:
-        """Whether a rule's message was left behind since the first of several tries."""
+        """Whether a rule's message was left behind since the first of several tries.
+
+        Then someone may have dealt with it, and the text would go to whatever came next.
+        """
         if action.failed_tries == 0:
-            action.seen_text = text or action.seen_text
+            if text is not None:
+                action.seen_text = text
             return False
-        rule = self._rule_for(action)
-        if rule is None or text is None or action.seen_text is None:
-            return False  # Only manual schedules get here. They don't depend on a message.
-        return _left_behind(rule, action.seen_text, text)
+        if action.manual_schedule_id is not None:
+            return False
+        rule, before = self._rule_for(action), action.seen_text
+        if rule is None or before is None or text is None:
+            return False
+        old, new = find_rule_match(rule, before), find_rule_match(rule, text)
+        if new is None:
+            return old is not None or text != before
+        if old is not None:
+            if new.snippet != old.snippet:
+                return True
+            lines_gone = before.count("\n", old.match_end) - text.count("\n", new.match_end)
+            if lines_gone < 0:
+                return True
+            if not _is_replaced(rule, before, old, text, new, lines_gone):
+                return False
+        # The same message came up again, so the next look has to take it for a new one.
+        key = (action.terminal_id, action.rule_id)
+        self._rule_state.setdefault(key, RulePaneState()).handled_current_match = False
+        return True
 
     def _try_later(
         self,

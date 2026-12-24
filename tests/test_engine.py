@@ -1197,6 +1197,7 @@ class EngineTests(unittest.TestCase):
             timing = "immediate"
             only_when_idle = false
             cooldown_seconds = 10
+            lines = 5
             send = "yes"
             """
         )
@@ -1207,6 +1208,7 @@ class EngineTests(unittest.TestCase):
             ("cleared", "> \n9:01 AM", 0),
             # The next question gets its own answer, once.
             ("asked again", "Go on?\n> yes\nGo on?\n> \n9:01 AM", 1),
+            ("asked again, first one out of view", "> yes\nGo on?\n> \n9:01 AM", 1),
         ):
             with self.subTest(name):
                 clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
@@ -1258,7 +1260,47 @@ class EngineTests(unittest.TestCase):
         clock.advance(seconds=2)
         engine.tick()
         self.assertEqual(engine.pending_actions(), [])
-        self.assertIn("Not sent: 'continue'", str(client.notifications[-1][1]))
+        self.assertIn("Gave up sending 'continue'", str(client.notifications[-1][1]))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_message_that_replaces_an_equal_one_gets_its_own_delay(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "retry"
+            substring = "Retry later"
+            timing = "delay"
+            delay_seconds = 100
+            cooldown_seconds = 10
+            lines = 7
+            send = "go"
+            """
+        )
+        old = "\n".join([*"abcdef", "Retry later"])
+        for name, at_first_try, later in (
+            ("after new output", old, "\n".join([*"uvwxyz", "Retry later"])),
+            ("after the pane was cleared", "", old),
+        ):
+            with self.subTest(name):
+                clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+                client = FakeHerdrClient()
+                engine = AutocmdEngine(cfg, client, now_fn=clock)
+                client.set_pane(pane_id="w1:p1", terminal_id="t1", text=old)
+                engine.tick()
+                client.pane_text["w1:p1"] = at_first_try
+                client.prompt_error = HerdrApiError("agent_not_ready", "still starting")
+                clock.advance(seconds=100)
+                engine.tick()
+                self.assertEqual(client.prompt_tries, 1)
+                client.prompt_error = None
+                client.pane_text["w1:p1"] = later
+                clock.advance(seconds=SEND_RETRY_SECONDS)
+                engine.tick()
+                self.assertEqual((client.sent, len(engine.pending_actions())), ([], 1))
+                for _ in range(200):
+                    clock.advance(seconds=2)
+                    engine.tick()
+                self.assertEqual(len(client.sent), 1)
 
     # Bugs caught: 0, False positives: 0
     def test_a_message_that_appears_while_a_send_is_tried_again_is_not_missed(self) -> None:
