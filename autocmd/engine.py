@@ -32,6 +32,18 @@ RETRY_WINDOW_SECONDS = 300.0
 # moment, but a pane that stays without the agent is being used for something else.
 AGENT_RETURN_SECONDS = 600.0
 
+# What Herdr answers when it typed nothing because no agent was ready for a prompt. That can pass:
+# the agent is still starting, or a program it runs is in the foreground.
+NOT_READY_CODES = frozenset({"agent_not_ready", "agent_not_found"})
+
+# How often a send that did not go out is tried, and how far apart: for four and a half minutes.
+SEND_TRIES = 10
+SEND_RETRY_SECONDS = 30.0
+
+# How often a text is sent that Herdr did not answer and that did not show up in the pane. A
+# program that hangs can still read each of these copies later.
+UNANSWERED_SENDS = 2
+
 
 @dataclass(frozen=True)
 class MatchResult:
@@ -69,7 +81,7 @@ class ScheduledAction:
     press_enter: bool = True
     target_label: str | None = None
     # Why an overdue action is still waiting: "working", "blocked", "unreachable", "agent gone",
-    # "error", or "unconfirmed" while an earlier send to the same pane is being checked.
+    # "error", "not ready", or "unconfirmed" while an earlier send to the same pane is checked.
     deferred_status: str | None = None
     # What a manual schedule's pane showed when it was made (see ManualSchedule).
     agent_kind: str | None = None
@@ -79,6 +91,12 @@ class ScheduledAction:
     # first try, goes out whatever the pane is doing.
     any_status: bool = False
     unanswered: UnansweredSend | None = None
+    unanswered_sends: int = 0
+    # Tries that failed before Herdr typed anything, and when the next one is due.
+    failed_tries: int = 0
+    retry_at: datetime | None = None
+    # What the pane showed at the first try, or when a rule's message was found.
+    seen_text: str | None = None
 
 
 @dataclass
@@ -234,6 +252,21 @@ def _is_another_prompt(before: list[str], now: list[str], lines_gone: int) -> bo
     return shared & (old_near | new_near) <= groups_of_three(now[:same])
 
 
+def _is_replaced(
+    rule: Rule, before: str, old: MatchResult, now: str, new: MatchResult, lines_gone: int
+) -> bool:
+    """Whether a message is another one than before, although its text is the same."""
+
+    def answers_above(text: str, match: MatchResult) -> int:
+        return _count_sent(rule.send, text[: match.match_start]) if rule.send else 0
+
+    return (
+        new.match_count > old.match_count
+        or answers_above(now, new) > answers_above(before, old)
+        or _is_another_prompt(_lines_up_from(old, before), _lines_up_from(new, now), lines_gone)
+    )
+
+
 def compute_due_time(
     rule: Rule, parse_window: str, now: datetime
 ) -> tuple[datetime | None, str]:
@@ -386,6 +419,11 @@ class AutocmdEngine:
         if self._on_manual_schedule_done is not None:
             self._on_manual_schedule_done(schedule_id)
 
+    def _close(self, action: ScheduledAction) -> None:
+        """An action is over, sent or not. Nothing may send it again."""
+        self._pending.pop((action.terminal_id, action.rule_id), None)
+        self._finish_manual_schedule(action.manual_schedule_id)
+
     def pending_actions(self) -> list[ScheduledAction]:
         return sorted(self._pending.values(), key=lambda a: a.due_at)
 
@@ -399,9 +437,9 @@ class AutocmdEngine:
         # Exclude actions already past due and deferred on pane state (working/blocked)
         # so the daemon falls back to normal poll_interval_seconds instead of busy-polling.
         upcoming = [
-            a.due_at
+            due
             for a in self._pending.values()
-            if a.due_at > current or a.deferred_status is None
+            if (due := a.retry_at or a.due_at) > current or a.deferred_status is None
         ]
         if not upcoming:
             return None
@@ -516,7 +554,8 @@ class AutocmdEngine:
         in_order = sorted(
             self._pending.items(), key=lambda item: (item[1].unanswered is None, item[1].due_at)
         )
-        # Panes where a scheduled command failed. Later commands wait for it, to keep their order.
+        # Panes where a scheduled command failed and is tried again. Later commands wait for it, to
+        # keep their order.
         failed: set[str] = set()
         for key, action in in_order:
             pane = panes_by_term.get(action.terminal_id)
@@ -531,12 +570,17 @@ class AutocmdEngine:
                 self._process_action(key, action, pane, current)
             except HerdrConnectionError:
                 raise
-            except Exception:
-                # Tried again on the next check, but not in a hurry.
-                action.deferred_status = "error"
-                if is_manual:
-                    failed.add(action.terminal_id)
+            except Exception as exc:
                 self._log_unexpected_error(pane, action.rule_id)
+                if self._pending.get(key) is action:
+                    self._try_later(pane, action, current, "error", repr(exc))
+            if (
+                is_manual
+                and self._pending.get(key) is action
+                and action.retry_at is not None
+                and current < action.retry_at
+            ):
+                failed.add(action.terminal_id)
 
     def _process_action(
         self,
@@ -551,11 +595,14 @@ class AutocmdEngine:
             if reached is None:
                 return
             if reached:
-                self._pending.pop(key, None)
-                self._finish_manual_schedule(action.manual_schedule_id)
+                self._close(action)
                 self._mark_sent(
                     pane, action, current, "without an answer from Herdr", confirmed=False
                 )
+                return
+            if action.unanswered_sends >= UNANSWERED_SENDS:
+                why = f"no answer from Herdr after {action.unanswered_sends} tries"
+                self._give_up_send(pane, action, current, why)
                 return
             action.unanswered = None
 
@@ -574,6 +621,11 @@ class AutocmdEngine:
                 pane_id=pane.pane_id,
                 detail="pane became active (working) before scheduled send",
             )
+            if action.failed_tries:
+                self._notify(
+                    f"Autocmd canceled ({action.rule_id})",
+                    f"{pane.pane_id} became active. Gave up sending {action.send!r}.",
+                )
             return
 
         if current < action.due_at:
@@ -584,6 +636,9 @@ class AutocmdEngine:
             return
 
         if self._waits_for_agent(pane, action, current):
+            return
+
+        if action.retry_at is not None and current < action.retry_at:
             return
 
         if action.manual_schedule_id is not None:
@@ -597,9 +652,7 @@ class AutocmdEngine:
                         detail=f"pane is {pane.agent_status}; waiting until ready before sending scheduled input",
                     )
                 return
-            if self._execute_action(pane, action, current):
-                self._pending.pop(key, None)
-                self._finish_manual_schedule(action.manual_schedule_id)
+            self._execute_action(pane, action, current)
             return
 
         if action.only_when_idle and pane.agent_status == "working":
@@ -613,6 +666,10 @@ class AutocmdEngine:
                 rule_id=action.rule_id,
                 pane_id=pane.pane_id,
                 detail="pane is blocked on an approval/question dialog; not sending input",
+            )
+            self._notify(
+                f"Autocmd canceled ({action.rule_id})",
+                f"{pane.pane_id} waits for an approval or an answer. Not sent: {action.send!r}",
             )
             return
 
@@ -649,8 +706,7 @@ class AutocmdEngine:
                 detail=f"pane shows {instead}; waiting for that to change before sending",
             )
         elif current >= action.agent_gone_since + timedelta(seconds=AGENT_RETURN_SECONDS):
-            self._pending.pop((action.terminal_id, action.rule_id), None)
-            self._finish_manual_schedule(action.manual_schedule_id)
+            self._close(action)
             self._record_event(
                 "cancelled",
                 rule_id=action.rule_id,
@@ -660,11 +716,10 @@ class AutocmdEngine:
                     f"{action.send!r} was not sent"
                 ),
             )
-            if action.manual_schedule_id is not None:
-                self._notify(
-                    f"Autocmd canceled ({action.rule_id})",
-                    f"{pane.pane_id} shows {instead}. Not sent: {action.send!r}",
-                )
+            self._notify(
+                f"Autocmd canceled ({action.rule_id})",
+                f"{pane.pane_id} shows {instead}. Not sent: {action.send!r}",
+            )
         return True
 
     def _awaits_confirmation(self, terminal_id: str) -> bool:
@@ -882,6 +937,7 @@ class AutocmdEngine:
             cooldown_seconds=rule.cooldown_seconds,
             has_agent_filter=bool(rule.agents),
             any_status=due_at <= current and not rule.only_when_idle,
+            seen_text=text,
         )
 
         # Pending until the send went through, so a connection error leaves it queued.
@@ -987,26 +1043,41 @@ class AutocmdEngine:
 
     def _execute_action(
         self, pane: PaneSnapshot, action: ScheduledAction, current: datetime
-    ) -> bool:
-        """Execute a scheduled action. Returns False only if deferred for retry.
+    ) -> None:
+        """Send one action. It stays pending only if it is to be sent later.
 
         Raises HerdrConnectionError after marking the action for a retry, and leaves it pending.
-        Once Herdr answered, a rule's action is no longer pending. The caller removes manual ones.
+        These retries have no limit while Herdr cannot be reached, since then nothing goes out.
         """
-        state: RulePaneState | None = None
-        if action.manual_schedule_id is None:
-            key = (action.terminal_id, action.rule_id)
-            state = self._rule_state.setdefault(key, RulePaneState())
-
         text_before: str | None = None
         send_started = False
         try:
             text_before = self._read_action_pane(pane, action)
+            if text_before is None and action.failed_tries and action.manual_schedule_id is None:
+                why = "could not check whether the message is still there"
+                self._try_later(pane, action, current, "error", why)
+                return
+            if self._pane_moved_on(action, text_before):
+                self._close(action)
+                # What is there now was not looked at while this was pending.
+                self._last_pane_signature.pop(pane.terminal_id, None)
+                self._record_event(
+                    "cancelled",
+                    rule_id=action.rule_id,
+                    pane_id=pane.pane_id,
+                    detail=f"the pane moved on before {action.send!r} could be sent",
+                )
+                self._notify(
+                    f"Autocmd canceled ({action.rule_id})",
+                    f"{pane.pane_id} moved on. Gave up sending {action.send!r}.",
+                )
+                return
             send_started = True
             used_method = self._send_to_pane(pane, action)
         except HerdrConnectionError as exc:
             if send_started and exc.request_sent:
                 action.unanswered = UnansweredSend(text_before)
+                action.unanswered_sends += 1
             if action.deferred_status != "unreachable":
                 action.deferred_status = "unreachable"
                 self._record_event(
@@ -1030,23 +1101,104 @@ class AutocmdEngine:
                         pane_id=pane.pane_id,
                         detail="pane became blocked; waiting until unblocked before sending scheduled input",
                     )
+            elif exc.code in NOT_READY_CODES:
+                self._try_later(pane, action, current, "not ready", str(exc))
+            else:
+                # Some of these errors, such as agent_prompt_failed, can come after Herdr typed
+                # the text.
+                self._give_up_send(pane, action, current, str(exc))
+            return
+        except Exception as exc:
+            self._log_unexpected_error(pane, action.rule_id)
+            if send_started:
+                # Herdr may have typed the text, so don't risk typing it twice.
+                self._give_up_send(pane, action, current, repr(exc))
+            else:
+                self._try_later(pane, action, current, "error", repr(exc))
+            return
+
+        # Before anything that could fail, or the text would be sent again.
+        self._close(action)
+        self._mark_sent(pane, action, current, f"via {used_method}")
+
+    def _pane_moved_on(self, action: ScheduledAction, text: str | None) -> bool:
+        """Whether a rule's message was left behind since the first of several tries.
+
+        Then someone may have dealt with it, and the text would go to whatever came next.
+        """
+        if action.failed_tries == 0:
+            if text is not None:
+                action.seen_text = text
+            return False
+        if action.manual_schedule_id is not None:
+            return False
+        rule, before = self._rule_for(action), action.seen_text
+        if rule is None or before is None or text is None:
+            return False
+        old, new = find_rule_match(rule, before), find_rule_match(rule, text)
+        if new is None:
+            return old is not None or text != before
+        if old is not None:
+            if new.snippet != old.snippet:
+                return True
+            lines_gone = before.count("\n", old.match_end) - text.count("\n", new.match_end)
+            if lines_gone < 0:
+                return True
+            if not _is_replaced(rule, before, old, text, new, lines_gone):
                 return False
+        # The same message came up again, so the next look has to take it for a new one.
+        key = (action.terminal_id, action.rule_id)
+        self._rule_state.setdefault(key, RulePaneState()).handled_current_match = False
+        return True
+
+    def _try_later(
+        self,
+        pane: PaneSnapshot,
+        action: ScheduledAction,
+        current: datetime,
+        status: str,
+        why: str,
+    ) -> None:
+        """A send failed before anything was typed. Try it again in a while, but not forever."""
+        action.failed_tries += 1
+        if action.failed_tries >= SEND_TRIES:
+            self._give_up_send(pane, action, current, f"{why} ({action.failed_tries} tries)")
+            return
+        action.retry_at = current + timedelta(seconds=SEND_RETRY_SECONDS)
+        if action.failed_tries == 1:
             self._record_event(
-                "error",
+                "waiting",
                 rule_id=action.rule_id,
                 pane_id=pane.pane_id,
-                detail=f"failed to send {action.send!r}: {exc}",
+                detail=(
+                    f"could not send {action.send!r}; trying again every "
+                    f"{SEND_RETRY_SECONDS:g}s, up to {SEND_TRIES} times: {why}"
+                ),
             )
-            if state is not None:
-                self._pending.pop(key, None)
-                state.cooldown_until = current + timedelta(seconds=action.cooldown_seconds)
-            return True
+        action.deferred_status = status
 
-        if state is not None:
-            # Before anything that could fail, or the text would be sent again.
-            self._pending.pop(key, None)
-        self._mark_sent(pane, action, current, f"via {used_method}")
-        return True
+    def _give_up_send(
+        self, pane: PaneSnapshot, action: ScheduledAction, current: datetime, why: str
+    ) -> None:
+        """Drop a text that could not be sent, and say so."""
+        self._close(action)
+        if action.manual_schedule_id is None:
+            state = self._rule_state.setdefault(
+                (action.terminal_id, action.rule_id), RulePaneState()
+            )
+            state.cooldown_until = current + timedelta(seconds=action.cooldown_seconds)
+            # What is there now was not looked at while this was pending.
+            self._last_pane_signature.pop(pane.terminal_id, None)
+        self._record_event(
+            "error",
+            rule_id=action.rule_id,
+            pane_id=pane.pane_id,
+            detail=f"gave up sending {action.send!r}: {why}",
+        )
+        self._notify(
+            f"Autocmd gave up ({action.rule_id})",
+            f"Gave up sending {action.send!r} to {pane.pane_id}: {why}. Check the pane.",
+        )
 
     def _mark_sent(
         self,
@@ -1098,7 +1250,7 @@ class AutocmdEngine:
                 return "agent.prompt"
             except HerdrApiError as exc:
                 # Never fall back to raw pane input if the agent is blocked on an approval dialog.
-                if exc.code == "not_found" and not action.has_agent_filter:
+                if exc.code == "agent_not_found" and not action.has_agent_filter:
                     self.client.send_pane_input(pane.pane_id, action.send, press_enter=True)
                     return "pane.send_input"
                 raise

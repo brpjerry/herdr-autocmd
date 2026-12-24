@@ -303,7 +303,7 @@ class ScheduleFeatureTests(unittest.TestCase):
                 self.assertEqual(len(client.notifications), 1)
                 self.assertIn("Check the build", str(client.notifications[0][1]))
 
-    # Bugs caught: 0, False positives: 0
+    # Bugs caught: 0, False positives: 1
     def test_a_schedule_for_an_agent_that_exits_at_the_last_moment_is_not_typed(self) -> None:
         for made_for, expected in (
             ("claude", []),
@@ -314,7 +314,7 @@ class ScheduleFeatureTests(unittest.TestCase):
                 client = FakeHerdrClient()
                 engine = AutocmdEngine(parse_config_text("rules = []\n"), client, now_fn=clock)
                 client.set_pane(pane_id="w1:p1", terminal_id="t1", text="", agent="claude")
-                client.prompt_error = HerdrApiError("not_found", "no such agent")
+                client.prompt_error = HerdrApiError("agent_not_found", "no such agent")
                 engine.sync_manual_schedules([sched])
                 engine.tick()
                 self.assertEqual(client.sent, expected)
