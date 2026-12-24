@@ -111,6 +111,8 @@ class RulePaneState:
     lines_up_from_match: list[str] = field(default_factory=list)
     # How many lines stood below that match at first. If they go away, as many can appear above.
     lines_below_match: int = 0
+    # True once our text stood behind the last handled match, on the same line.
+    answer_on_line: bool = False
     # Lines with our text that showed up below the last handled match.
     answer_lines: Counter[str] = field(default_factory=Counter)
     cooldown_until: datetime | None = None
@@ -194,6 +196,17 @@ def _lines_with(sent: str, text: str) -> Counter[str]:
         for line in text.splitlines()
         if line.strip() and (not first_line or _count_sent(first_line, line))
     )
+
+
+def _carries_answer(line: str, prompt: str, sent: str) -> bool:
+    """Whether a line is a prompt with what was sent (its first line) behind it.
+
+    This is how a terminal shows an answer to a question such as "Proceed? [Y/n]".
+    """
+    answer = " ".join(sent.strip().partition("\n")[0].split())
+    if not prompt or not answer or not line.startswith(prompt):
+        return False
+    return line[len(prompt) :].lstrip().startswith(answer)
 
 
 def _lines_up_from(match: MatchResult, text: str) -> list[str]:
@@ -843,8 +856,13 @@ class AutocmdEngine:
             state.last_sent_count_before_match = 0
             state.sent_lines_below_match = Counter()
             state.lines_up_from_match = []
+            state.answer_on_line = False
             state.answer_lines = Counter()
             return
+
+        # Someone can answer a prompt by hand while the cooldown holds it back.
+        if self._is_answered(rule, state, match.snippet, state.held_snippet):
+            state.last_matched_snippet = state.held_snippet
 
         is_new = self._is_new_match(rule, state, match, text)
         if is_new and state.cooldown_until is not None and current < state.cooldown_until:
@@ -863,8 +881,11 @@ class AutocmdEngine:
         state.held_since = None
 
         if not is_new:
-            # Track shrinking count if older duplicate matches scroll off the top.
-            if match.snippet == state.last_matched_snippet:
+            prompt = state.last_matched_snippet
+            answer_on_line = self._is_answered(rule, state, match.snippet, prompt)
+            if match.snippet == prompt or answer_on_line:
+                state.answer_on_line = answer_on_line
+                # Track shrinking count if older duplicate matches scroll off the top.
                 state.last_match_count = min(
                     state.last_match_count, match.match_count
                 )
@@ -881,6 +902,7 @@ class AutocmdEngine:
             _count_sent(rule.send, text[: match.match_start]) if rule.send else 0
         )
         state.interrupted = None
+        state.held_snippet = ""
         state.handled_current_match = True
         state.last_matched_snippet = match.snippet
         state.last_match_count = match.match_count
@@ -888,6 +910,7 @@ class AutocmdEngine:
         state.sent_lines_below_match = _lines_with(rule.send, text[match.match_end :])
         state.lines_up_from_match = _lines_up_from(match, text)
         state.lines_below_match = text.count("\n", match.match_end)
+        state.answer_on_line = False
         state.answer_lines = Counter()
         state.answered_last_match = False
 
@@ -999,10 +1022,28 @@ class AutocmdEngine:
         )
 
     @staticmethod
+    def _is_answered(rule: Rule, state: RulePaneState, line: str, prompt: str) -> bool:
+        """Whether a line is a prompt of an immediate rule with the rule's answer behind it."""
+        # The rule may have been edited since it answered.
+        return rule.timing == "immediate" and any(
+            _carries_answer(line, prompt, sent) for sent in (rule.send, state.last_sent_text or "")
+        )
+
+    @staticmethod
     def _is_new_match(
         rule: Rule, state: RulePaneState, match: MatchResult, text: str
     ) -> bool:
+        # The answer is already there, so it must not be typed again.
+        if AutocmdEngine._is_answered(
+            rule, state, match.snippet, state.last_matched_snippet
+        ):
+            return False
+
         if not state.handled_current_match:
+            return True
+
+        # The last handled match had its answer behind it, and this one has none.
+        if state.answer_on_line and rule.timing == "immediate":
             return True
 
         # Different matched line (e.g., new reset time) counts as a new event.
