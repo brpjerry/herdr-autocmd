@@ -170,9 +170,14 @@ def _local_zone(now: datetime) -> tzinfo | None:
     return None if isinstance(now.tzinfo, timezone) else now.tzinfo
 
 
-def _in_zone(naive: datetime, tz: tzinfo | None) -> datetime:
+def _in_zone(naive: datetime, tz: tzinfo | None, now: datetime) -> datetime:
     """Read a date and time without a timezone as one in tz (see _local_zone)."""
-    return naive.astimezone() if tz is None else naive.replace(tzinfo=tz)
+    if tz is not None:
+        return naive.replace(tzinfo=tz)
+    # The current offset is right unless the clocks change. It also tells which one is meant when
+    # they were just set back and an hour comes twice.
+    as_now = naive.replace(tzinfo=now.tzinfo)
+    return as_now if as_now.astimezone().replace(tzinfo=None) == naive else naive.astimezone()
 
 
 def _resolve_timezone(
@@ -275,7 +280,7 @@ def _parse_iso_datetime(text: str, now: datetime) -> ParsedReset | None:
     local_tz = _local_zone(now)
     try:
         dt = datetime.fromisoformat(normalized)
-        dt = _in_zone(dt, local_tz) if dt.tzinfo is None else dt.astimezone(local_tz)
+        dt = _in_zone(dt, local_tz, now) if dt.tzinfo is None else dt.astimezone(local_tz)
     except ValueError:
         return None
     if dt < now - timedelta(seconds=CLOCK_SKEW_GRACE_SECONDS):
@@ -303,14 +308,14 @@ def _parse_date_and_time(text: str, now: datetime) -> ParsedReset | None:
         year = int(match.group("year")) if match.group("year") else now_in_tz.year
         try:
             candidate = _in_zone(
-                datetime(year, month, day, clock.hour, clock.minute, clock.second), tz
+                datetime(year, month, day, clock.hour, clock.minute, clock.second), tz, now
             )
         except ValueError:
             continue
         if not match.group("year") and candidate < now_in_tz - timedelta(days=1):
             try:
                 candidate = _in_zone(
-                    datetime(year + 1, month, day, clock.hour, clock.minute, clock.second), tz
+                    datetime(year + 1, month, day, clock.hour, clock.minute, clock.second), tz, now
                 )
             except ValueError:
                 continue
@@ -339,9 +344,9 @@ def _parse_clock_time(text: str, now: datetime) -> ParsedReset | None:
         tz = _resolve_timezone(match.group("iana"), match.group("abbrev"), local_tz)
         now_in_tz = now.astimezone(tz)
         today = now_in_tz.date()
-        candidate = _in_zone(datetime.combine(today, clock), tz)
+        candidate = _in_zone(datetime.combine(today, clock), tz, now)
         if candidate < now_in_tz - timedelta(seconds=CLOCK_SKEW_GRACE_SECONDS):
-            candidate = _in_zone(datetime.combine(today + timedelta(days=1), clock), tz)
+            candidate = _in_zone(datetime.combine(today + timedelta(days=1), clock), tz, now)
         elif candidate < now_in_tz:
             candidate = now_in_tz
         target = candidate.astimezone(local_tz)
@@ -354,8 +359,8 @@ def _parse_clock_time(text: str, now: datetime) -> ParsedReset | None:
 def parse_reset_time(text: str, now: datetime | None = None) -> ParsedReset | None:
     """Parse a reset timestamp or relative duration from rate-limit text.
 
-    Returns a ParsedReset whose target_time is timezone-aware (in local time), or None if no
-    reset time can be extracted.
+    Returns a ParsedReset whose target_time is timezone-aware, or None if no reset time can be
+    extracted. A time that names no timezone is a local time.
     """
     current = now if now is not None else datetime.now().astimezone()
     if current.tzinfo is None:
@@ -389,7 +394,7 @@ def _parse_schedule_at(at: str, current: datetime) -> ParsedReset:
         normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
         try:
             dt = datetime.fromisoformat(normalized)
-            dt = _in_zone(dt, local_tz) if dt.tzinfo is None else dt.astimezone(local_tz)
+            dt = _in_zone(dt, local_tz, current) if dt.tzinfo is None else dt.astimezone(local_tz)
         except ValueError as exc:
             raise ValueError(f"could not parse time {at!r}: {exc}") from exc
         if dt <= current:
@@ -412,7 +417,7 @@ def _parse_schedule_at(at: str, current: datetime) -> ParsedReset:
             now_in_tz = current.astimezone(tz)
             day_offset = 1 if day_match.group("day_kw").lower() == "tomorrow" else 0
             target_date = now_in_tz.date() + timedelta(days=day_offset)
-            candidate = _in_zone(datetime.combine(target_date, clock), tz)
+            candidate = _in_zone(datetime.combine(target_date, clock), tz, current)
             target = candidate.astimezone(local_tz)
             if target <= current:
                 raise ValueError(f"scheduled time {at!r} is in the past")
@@ -440,14 +445,16 @@ def _parse_schedule_at(at: str, current: datetime) -> ParsedReset:
             year = int(explicit_year) if explicit_year else now_in_tz.year
             try:
                 candidate = _in_zone(
-                    datetime(year, month, day, clock.hour, clock.minute, clock.second), tz
+                    datetime(year, month, day, clock.hour, clock.minute, clock.second), tz, current
                 )
             except ValueError as exc:
                 raise ValueError(f"invalid date in {at!r}: {exc}") from exc
             if not explicit_year and candidate.date() < now_in_tz.date():
                 try:
                     candidate = _in_zone(
-                        datetime(year + 1, month, day, clock.hour, clock.minute, clock.second), tz
+                        datetime(year + 1, month, day, clock.hour, clock.minute, clock.second),
+                        tz,
+                        current,
                     )
                 except ValueError as exc:
                     raise ValueError(f"invalid date in {at!r}: {exc}") from exc
@@ -473,9 +480,9 @@ def _parse_schedule_at(at: str, current: datetime) -> ParsedReset:
             )
             now_in_tz = current.astimezone(tz)
             today = now_in_tz.date()
-            candidate = _in_zone(datetime.combine(today, clock), tz)
+            candidate = _in_zone(datetime.combine(today, clock), tz, current)
             if candidate <= now_in_tz:
-                candidate = _in_zone(datetime.combine(today + timedelta(days=1), clock), tz)
+                candidate = _in_zone(datetime.combine(today + timedelta(days=1), clock), tz, current)
             target = candidate.astimezone(local_tz)
             raw_label = cleaned if cleaned.lower().startswith("at ") else f"at {cleaned}"
             return ParsedReset(target_time=target, kind="clock", raw_match=raw_label)

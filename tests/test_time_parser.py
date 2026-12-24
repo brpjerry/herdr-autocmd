@@ -183,6 +183,21 @@ class TimeParserTests(unittest.TestCase):
                         self.assertEqual(shown.target_time.timestamp(), target.timestamp())
 
     # Bugs caught: 0, False positives: 0
+    def test_a_time_in_the_repeated_hour_is_the_one_still_to_come(self) -> None:
+        with computer_in("America/Los_Angeles"):
+            for fold, expected_utc in ((0, 8), (1, 9)):
+                with self.subTest(fold=fold):
+                    # 1:15 AM comes twice on this day, first as PDT and then as PST.
+                    now = datetime(2026, 11, 1, 1, 15, fold=fold).astimezone()
+                    expected = datetime(2026, 11, 1, expected_utc, 30, tzinfo=timezone.utc)
+                    for when in ("1:30 AM", "Nov 1, 1:30 AM", "2026-11-01T01:30"):
+                        typed = parse_schedule_time(at=when, now=now)
+                        self.assertEqual(typed.target_time, expected)
+                    shown = parse_reset_time("Try again at 1:30 AM", now=now)
+                    assert shown is not None
+                    self.assertEqual(shown.target_time, expected)
+
+    # Bugs caught: 0, False positives: 0
     def test_a_named_timezone_and_a_duration_do_not_depend_on_the_local_clock_change(self) -> None:
         with computer_in("America/Los_Angeles"):
             now = datetime(2027, 3, 13, 20, 0).astimezone()
