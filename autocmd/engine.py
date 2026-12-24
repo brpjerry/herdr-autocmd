@@ -92,11 +92,11 @@ class ScheduledAction:
     any_status: bool = False
     unanswered: UnansweredSend | None = None
     unanswered_sends: int = 0
-    # Tries that failed before Herdr typed anything, when the next one is due, and what the pane
-    # showed at the first one.
+    # Tries that failed before Herdr typed anything, and when the next one is due.
     failed_tries: int = 0
     retry_at: datetime | None = None
-    text_at_first_try: str | None = None
+    # What the pane showed at the first try, or when a rule's message was found.
+    seen_text: str | None = None
 
 
 @dataclass
@@ -202,19 +202,6 @@ def _lines_up_from(match: MatchResult, text: str) -> list[str]:
     return [line for line in lines if line]
 
 
-def _left_behind(rule: Rule, before: str, now: str) -> bool:
-    """Whether a rule's message is gone, or more lines follow it than before.
-
-    Then someone may have dealt with it, and the rule's text would go to whatever came next.
-    """
-    old, new = find_rule_match(rule, before), find_rule_match(rule, now)
-    if old is None:
-        return now != before
-    if new is None or new.snippet != old.snippet:
-        return True
-    return now.count("\n", new.match_end) > before.count("\n", old.match_end)
-
-
 def _is_another_prompt(before: list[str], now: list[str], lines_gone: int) -> bool:
     """Whether a matched line is a different one than before, although its text is the same.
 
@@ -263,6 +250,22 @@ def _is_another_prompt(before: list[str], now: list[str], lines_gone: int) -> bo
     # Fewer shared lines count only close to the prompt, and only if they are not its heading:
     # those further up can belong to older prompts.
     return shared & (old_near | new_near) <= groups_of_three(now[:same])
+
+
+def _left_behind(rule: Rule, before: str, now: str) -> bool:
+    """Whether a rule's message is gone, or something new follows it, such as the same message.
+
+    Then someone may have dealt with it, and the rule's text would go to whatever came next.
+    """
+    old, new = find_rule_match(rule, before), find_rule_match(rule, now)
+    if old is None:
+        return now != before
+    if new is None or new.snippet != old.snippet or new.match_count > old.match_count:
+        return True
+    lines_gone = before.count("\n", old.match_end) - now.count("\n", new.match_end)
+    return lines_gone < 0 or _is_another_prompt(
+        _lines_up_from(old, before), _lines_up_from(new, now), lines_gone
+    )
 
 
 def compute_due_time(
@@ -435,9 +438,9 @@ class AutocmdEngine:
         # Exclude actions already past due and deferred on pane state (working/blocked)
         # so the daemon falls back to normal poll_interval_seconds instead of busy-polling.
         upcoming = [
-            a.due_at
+            due
             for a in self._pending.values()
-            if a.due_at > current or a.deferred_status is None
+            if (due := a.retry_at or a.due_at) > current or a.deferred_status is None
         ]
         if not upcoming:
             return None
@@ -619,6 +622,11 @@ class AutocmdEngine:
                 pane_id=pane.pane_id,
                 detail="pane became active (working) before scheduled send",
             )
+            if action.failed_tries:
+                self._notify(
+                    f"Autocmd canceled ({action.rule_id})",
+                    f"{pane.pane_id} became active. Not sent: {action.send!r}",
+                )
             return
 
         if current < action.due_at:
@@ -930,6 +938,7 @@ class AutocmdEngine:
             cooldown_seconds=rule.cooldown_seconds,
             has_agent_filter=bool(rule.agents),
             any_status=due_at <= current and not rule.only_when_idle,
+            seen_text=text,
         )
 
         # Pending until the send went through, so a connection error leaves it queued.
@@ -1045,6 +1054,10 @@ class AutocmdEngine:
         send_started = False
         try:
             text_before = self._read_action_pane(pane, action)
+            if text_before is None and action.failed_tries and action.manual_schedule_id is None:
+                why = "could not check whether the message is still there"
+                self._try_later(pane, action, current, "error", why)
+                return
             if self._pane_moved_on(action, text_before):
                 self._close(action)
                 # What is there now was not looked at while this was pending.
@@ -1054,6 +1067,10 @@ class AutocmdEngine:
                     rule_id=action.rule_id,
                     pane_id=pane.pane_id,
                     detail=f"the pane moved on before {action.send!r} could be sent",
+                )
+                self._notify(
+                    f"Autocmd canceled ({action.rule_id})",
+                    f"{pane.pane_id} moved on. Not sent: {action.send!r}",
                 )
                 return
             send_started = True
@@ -1107,13 +1124,13 @@ class AutocmdEngine:
 
     def _pane_moved_on(self, action: ScheduledAction, text: str | None) -> bool:
         """Whether a rule's message was left behind since the first of several tries."""
-        if action.failed_tries == 0 or action.text_at_first_try is None:
-            action.text_at_first_try = text
+        if action.failed_tries == 0:
+            action.seen_text = text or action.seen_text
             return False
         rule = self._rule_for(action)
-        if action.manual_schedule_id is not None or rule is None or text is None:
-            return False
-        return _left_behind(rule, action.text_at_first_try, text)
+        if rule is None or text is None or action.seen_text is None:
+            return False  # Only manual schedules get here. They don't depend on a message.
+        return _left_behind(rule, action.seen_text, text)
 
     def _try_later(
         self,
@@ -1157,11 +1174,11 @@ class AutocmdEngine:
             "error",
             rule_id=action.rule_id,
             pane_id=pane.pane_id,
-            detail=f"failed to send {action.send!r}: {why}",
+            detail=f"gave up sending {action.send!r}: {why}",
         )
         self._notify(
             f"Autocmd gave up ({action.rule_id})",
-            f"Could not send {action.send!r} to {pane.pane_id}: {why}. Check the pane.",
+            f"Gave up sending {action.send!r} to {pane.pane_id}: {why}. Check the pane.",
         )
 
     def _mark_sent(

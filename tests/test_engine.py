@@ -1033,7 +1033,7 @@ class EngineTests(unittest.TestCase):
         with self.assertLogs("herdr_autocmd", "ERROR"):
             engine.tick()
         self.assertEqual(client.sent, [("pane.send_input", "w1:p2", "ls")])
-        self.assertIsNone(engine.next_due_seconds())
+        self.assertEqual(engine.next_due_seconds(), SEND_RETRY_SECONDS)
 
         # The second command also waits while the first one is not tried again yet.
         clock.advance(seconds=2)
@@ -1068,8 +1068,8 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(client.sent, [("agent.prompt", "w1:good", "continue")])
         self.assertIn("pane w1:bad (rule claude-5h-limit)", logs.output[0])
         self.assertEqual([a.pane_id for a in engine.pending_actions()], ["w1:bad", "w1:new"])
-        # The failing send must not make the watcher poll faster than normal.
-        self.assertGreater(engine.next_due_seconds(), 60)
+        # The failing send must not make the watcher check all the time, only for the next try.
+        self.assertEqual(engine.next_due_seconds(), SEND_RETRY_SECONDS)
 
     def _due_send(
         self, kind: str
@@ -1165,7 +1165,7 @@ class EngineTests(unittest.TestCase):
                     self.assertEqual(len(client.notifications), 1)
                     title, body = client.notifications[0]
                     self.assertIn("gave up", title)
-                    self.assertIn("Could not send 'continue' to w1:p1", str(body))
+                    self.assertIn("Gave up sending 'continue' to w1:p1", str(body))
 
     # Bugs caught: 0, False positives: 0
     def test_a_text_that_never_gets_an_answer_is_not_sent_over_and_over(self) -> None:
@@ -1196,6 +1196,7 @@ class EngineTests(unittest.TestCase):
             substring = "Go on?"
             timing = "immediate"
             only_when_idle = false
+            cooldown_seconds = 10
             send = "yes"
             """
         )
@@ -1204,6 +1205,8 @@ class EngineTests(unittest.TestCase):
             ("a clock went on", "Go on?\n> \n9:01 AM", 1),
             ("answered by hand", "Go on?\n> yes\nDelete all files?\n> \n9:01 AM", 0),
             ("cleared", "> \n9:01 AM", 0),
+            # The next question gets its own answer, once.
+            ("asked again", "Go on?\n> yes\nGo on?\n> \n9:01 AM", 1),
         ):
             with self.subTest(name):
                 clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
@@ -1213,12 +1216,49 @@ class EngineTests(unittest.TestCase):
                 client.prompt_error = HerdrApiError("agent_not_ready", "still starting")
                 engine.tick()
                 client.prompt_error = None
-                client.set_pane(pane_id="w1:p1", terminal_id="t1", text=later, revision=2)
-                for _ in range(60):
+                for revision in range(2, 62):
+                    client.set_pane(
+                        pane_id="w1:p1", terminal_id="t1", text=later, revision=revision
+                    )
                     clock.advance(seconds=2)
                     engine.tick()
                 self.assertEqual(len(client.sent), expected)
                 self.assertEqual(engine.pending_actions(), [])
+                dropped = [body for title, body in client.notifications if "canceled" in title]
+                self.assertEqual(len(dropped), 0 if name in ("unchanged", "a clock went on") else 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_rule_tries_again_only_after_it_could_read_the_pane(self) -> None:
+        limit = "You've hit your limit · resets 5pm (America/Los_Angeles)\n> "
+        refused = HerdrApiError("pane_read_failed", "refused")
+        for first_read_fails in (False, True):
+            for later, expected in ((limit, 1), ("Delete all files?\n> ", 0)):
+                with self.subTest(first_read_fails=first_read_fails, later=later):
+                    engine, clock, client, _ = self._due_send("rule")
+                    client.prompt_error = HerdrApiError("agent_not_ready", "still starting")
+                    client.read_error_once = refused if first_read_fails else None
+                    engine.tick()
+                    client.prompt_error = None
+                    client.pane_text["w1:p1"] = later
+                    client.read_error_once = refused
+                    clock.advance(seconds=SEND_RETRY_SECONDS)
+                    engine.tick()
+                    self.assertEqual(client.sent, [])
+                    clock.advance(seconds=SEND_RETRY_SECONDS)
+                    engine.tick()
+                    self.assertEqual(len(client.sent), expected)
+                    self.assertEqual(engine.pending_actions(), [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_rule_says_so_when_activity_ends_its_tries(self) -> None:
+        engine, clock, client, _ = self._due_send("rule")
+        client.prompt_error = HerdrApiError("agent_not_ready", "still starting")
+        engine.tick()
+        client.panes["t1"] = replace(client.panes["t1"], agent_status="working")
+        clock.advance(seconds=2)
+        engine.tick()
+        self.assertEqual(engine.pending_actions(), [])
+        self.assertIn("Not sent: 'continue'", str(client.notifications[-1][1]))
 
     # Bugs caught: 0, False positives: 0
     def test_a_message_that_appears_while_a_send_is_tried_again_is_not_missed(self) -> None:
