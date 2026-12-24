@@ -2,13 +2,29 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import os
+import time
+from typing import Iterator
 import unittest
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from autocmd.time_parser import format_local_datetime, parse_reset_time, parse_schedule_time
 
 LA_TZ = ZoneInfo("America/Los_Angeles")
+
+
+@contextmanager
+def computer_in(zone: str) -> Iterator[None]:
+    """Let this process run as on a computer in the given timezone."""
+    try:
+        with patch.dict(os.environ, {"TZ": zone}):
+            time.tzset()
+            yield
+    finally:
+        time.tzset()
 
 
 class TimeParserTests(unittest.TestCase):
@@ -135,13 +151,47 @@ class TimeParserTests(unittest.TestCase):
                     self.assertEqual(parsed.target_time, expected)
 
     # Bugs caught: 0, False positives: 0
-    def test_a_typed_schedule_time_rejects_an_impossible_timezone(self) -> None:
+    def test_a_typed_schedule_time_rejects_an_unknown_timezone(self) -> None:
         now = datetime(2026, 12, 6, 14, 0, 0, tzinfo=LA_TZ)
-        for name in ("/tmp", "..", "America/"):
+        for name in ("Foo/Bar", "America/Los_Angelos", "America", "/tmp", "..", "America/"):
             for when in ("5pm", "tomorrow 9am", "Dec 9, 5pm"):
                 with self.subTest(name=name, when=when):
                     with self.assertRaisesRegex(ValueError, "is not a timezone"):
                         parse_schedule_time(at=f"{when} ({name})", now=now)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_local_time_after_a_clock_change_is_not_an_hour_off(self) -> None:
+        with computer_in("America/Los_Angeles"):
+            for now, when, expected in (
+                ((2026, 12, 23, 14, 0), "Mar 20, 9am", (2027, 3, 20, 9, 0)),
+                ((2026, 12, 23, 14, 0), "Mar 20 2027 9:00", (2027, 3, 20, 9, 0)),
+                ((2026, 12, 23, 14, 0), "2027-03-20T09:00", (2027, 3, 20, 9, 0)),
+                ((2026, 10, 31, 20, 0), "tomorrow 9am", (2026, 11, 1, 9, 0)),
+                ((2027, 3, 13, 20, 0), "9am", (2027, 3, 14, 9, 0)),
+                ((2026, 11, 1, 0, 30), "5:00 AM", (2026, 11, 1, 5, 0)),
+                ((2026, 12, 23, 14, 0), "Dec 24, 9am", (2026, 12, 24, 9, 0)),
+            ):
+                # As the watcher and the command line get it: with the current offset only.
+                local_now = datetime(*now).astimezone()
+                target = datetime(*expected, tzinfo=LA_TZ)
+                with self.subTest(now=now, when=when):
+                    typed = parse_schedule_time(at=when, now=local_now)
+                    self.assertEqual(typed.target_time.timestamp(), target.timestamp())
+                    if not when.startswith("tomorrow"):
+                        shown = parse_reset_time(f"Try again at {when}", now=local_now)
+                        assert shown is not None
+                        self.assertEqual(shown.target_time.timestamp(), target.timestamp())
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_named_timezone_and_a_duration_do_not_depend_on_the_local_clock_change(self) -> None:
+        with computer_in("America/Los_Angeles"):
+            now = datetime(2027, 3, 13, 20, 0).astimezone()
+            named = parse_schedule_time(at="Mar 14, 9am (America/New_York)", now=now)
+            self.assertEqual(
+                named.target_time, datetime(2027, 3, 14, 13, 0, tzinfo=timezone.utc)
+            )
+            duration = parse_schedule_time(delay="12h", now=now)
+            self.assertEqual((duration.target_time - now).total_seconds(), 12 * 3600)
 
     # Bugs caught: 0, False positives: 0
     def test_unparseable_text_returns_none(self) -> None:

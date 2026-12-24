@@ -150,6 +150,9 @@ python3 herdr_autocmd.py schedule --at "3:52am" "Check if the build finished"
 python3 herdr_autocmd.py schedule --at "tomorrow 9am" "Run the morning sync"
 python3 herdr_autocmd.py schedule --in "20m" "continue"
 
+# Times are local, also after a clock change, unless a timezone is named (an unknown one is an error)
+python3 herdr_autocmd.py schedule --at "Mar 20, 5pm (America/New_York)" "Check the release"
+
 # Target another pane by pane ID or live Herdr agent name
 python3 herdr_autocmd.py schedule --in "15m" --pane w1:p2 "Check test results"
 python3 herdr_autocmd.py schedule --in "10m" --target reviewer "Review the latest commit"
