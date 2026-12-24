@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import unittest
 from zoneinfo import ZoneInfo
 
-from autocmd.config import parse_config_text
+from autocmd.config import Config, parse_config_text
 from autocmd.engine import SEND_RETRY_SECONDS, SEND_TRIES, AutocmdEngine
 from autocmd.herdr_client import (
     HerdrApiError,
@@ -1230,6 +1230,81 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(len(dropped), 0 if name in ("unchanged", "a clock went on") else 1)
 
     # Bugs caught: 0, False positives: 0
+    def test_a_refused_answer_goes_only_to_a_prompt_without_an_answer_on_its_line(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "proceed"
+            substring = "Proceed?"
+            timing = "immediate"
+            only_when_idle = false
+            cooldown_seconds = 10
+            lines = 4
+            send = "y"
+            """
+        )
+        # (name, the pane at the refused try, at the next ones, expected answers)
+        for name, before, later, expected in (
+            ("still waiting", "a\nProceed?", "a\nProceed?", 1),
+            ("waiting below an answered one", "Proceed? y\na\nProceed?", None, 1),
+            ("answered by hand", "a\nProceed?", "a\nProceed? y", 0),
+            ("answered by hand, with output", "a\nProceed?", "a\nProceed? y\nInstalling...", 0),
+            ("asked again", "a\nProceed?", "a\nProceed? y\nb\nProceed?", 1),
+            ("asked again, first one out of view", "a\nProceed?", "b\nc\nd\ne\nProceed?", 1),
+            ("both answered by hand", "a\nProceed?", "Proceed? y\nb\nProceed? y", 0),
+        ):
+            with self.subTest(name):
+                clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+                client = FakeHerdrClient()
+                engine = AutocmdEngine(cfg, client, now_fn=clock)
+                client.set_pane(pane_id="w1:p1", terminal_id="t1", text=before)
+                client.prompt_error = HerdrApiError("agent_not_ready", "still starting")
+                engine.tick()
+                client.prompt_error = None
+                text = later or before
+                for revision in range(2, 62):
+                    client.set_pane(
+                        pane_id="w1:p1", terminal_id="t1", text=text, revision=revision
+                    )
+                    clock.advance(seconds=2)
+                    sent_before = len(client.sent)
+                    engine.tick()
+                    if len(client.sent) > sent_before:
+                        # The terminal shows the answer on the line of the waiting prompt.
+                        text += " y"
+                self.assertEqual(len(client.sent), expected)
+                self.assertEqual(engine.pending_actions(), [])
+
+    # Bugs caught: 0, False positives: 0
+    def test_an_unanswered_send_is_recognized_on_the_line_of_the_prompt(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "proceed"
+            substring = "Proceed?"
+            timing = "immediate"
+            only_when_idle = false
+            cooldown_seconds = 10
+            send = "y"
+            """
+        )
+        clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        client.set_pane(pane_id="w1:p1", terminal_id="t1", text="Proceed?")
+        client.prompt_error = HerdrConnectionError("timed out", request_sent=True)
+        with self.assertRaises(HerdrConnectionError):
+            engine.tick()
+        client.prompt_error = None
+        for revision in range(2, 32):
+            client.set_pane(
+                pane_id="w1:p1", terminal_id="t1", text="Proceed? y", revision=revision
+            )
+            clock.advance(seconds=2)
+            engine.tick()
+        self.assertEqual((client.prompt_tries, engine.pending_actions()), (1, []))
+
+    # Bugs caught: 0, False positives: 0
     def test_a_rule_tries_again_only_after_it_could_read_the_pane(self) -> None:
         limit = "You've hit your limit · resets 5pm (America/Los_Angeles)\n> "
         refused = HerdrApiError("pane_read_failed", "refused")
@@ -1808,11 +1883,20 @@ class EngineTests(unittest.TestCase):
             "progress below an older prompt with the same lines above": lambda i: (
                 above + ["---", "Ready", prompt] + above[:18] + [f"{i} %", "---", "Ready", prompt]
             ),
+            "progress below two prompts": lambda i: (
+                ["Job", prompt, f"{i} %", "Job", prompt, f"{i + 1} %"]
+            ),
         }.items():
+            screens = ["\n".join(screen(i)) for i in range(8)]
             for send in ("", "r"):
                 with self.subTest(name, send=send):
-                    screens = ["\n".join(screen(i)) for i in range(8)]
                     self.assertEqual(self._answers_to(screens, send=send), [1] * 8)
+            with self.subTest(name, answer="behind the prompt"):
+                answered = [
+                    f"{prompt} r".join(text.rsplit(prompt, 1)) if i else text
+                    for i, text in enumerate(screens)
+                ]
+                self.assertEqual(self._answers_to(answered, send="r"), [1] * 8)
 
     # Bugs caught: 0, False positives: 0
     def test_a_prompt_pushed_up_by_output_that_goes_away_is_answered_once(self) -> None:
@@ -1844,6 +1928,177 @@ class EngineTests(unittest.TestCase):
                             self._answers_to(with_looks_between, send="y"),
                             [1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
                         )
+
+    # Repeated prompts that get only two answers, by the number of equal lines above each prompt
+    # and of other lines before the next one. There, a new prompt looks like the answered one with
+    # some changed lines above it. A missing answer is better than a second one, which could go to
+    # whatever runs by then.
+    UNANSWERED_LAYOUTS = {
+        (heading, distance)
+        for heading, distances in {
+            7: [9],
+            8: [7, 8],
+            9: [5, 6, 7, 8],
+            10: [3, 4, 5, 6, 7],
+            11: [1, 2, 3, 4, 5, 6],
+        }.items()
+        for distance in distances
+    }
+    # These get all answers if the watcher also looks at the pane between the prompts.
+    ANSWERED_WITH_LOOKS_BETWEEN = {(7, 9), (8, 8), (9, 8), (10, 7)}
+
+    # Bugs caught: 0, False positives: 0
+    def test_prompts_in_360_layouts_are_answered_once_except_for_the_known_ones(self) -> None:
+        for heading in range(12):
+            for distance in range(1, 31):
+                text = [f"line {i}" for i in range(30)]
+                at_prompts, with_looks_between = [], []
+                for prompt in range(5):
+                    text += [f"heading {i}" for i in range(heading)] + ["Press Enter to continue"]
+                    at_prompts.append("\n".join(text))
+                    text += [f"step {prompt}, line {i}" for i in range(distance)]
+                    with_looks_between += [at_prompts[-1], "\n".join(text)]
+                with self.subTest(heading=heading, distance=distance):
+                    layout = (heading, distance)
+                    known = layout in self.UNANSWERED_LAYOUTS
+                    # This program does not show what was typed.
+                    self.assertEqual(
+                        self._answers_to(at_prompts, send="y"),
+                        [1, 2, 2, 2, 2] if known else [1, 2, 3, 4, 5],
+                    )
+                    known = known and layout not in self.ANSWERED_WITH_LOOKS_BETWEEN
+                    self.assertEqual(
+                        self._answers_to(with_looks_between, send="y"),
+                        [1, 1] + [2] * 8 if known else [1, 1, 2, 2, 3, 3, 4, 4, 5, 5],
+                    )
+
+    # Bugs caught: 0, False positives: 0
+    def test_an_answer_behind_its_prompt_is_not_typed_again(self) -> None:
+        prompt = "Press Enter to continue"
+        for shown in ("yes", " yes", " yesInstalling..."):
+            for distance in range(1, 31):
+                with self.subTest(shown=shown, distance=distance):
+                    text = [f"line {i}" for i in range(30)]
+                    screens, expected = [], []
+                    for number in range(12):
+                        text.append(prompt)
+                        screens.append("\n".join(text))
+                        text[-1] += shown
+                        screens.append("\n".join(text))
+                        text += [f"step {number}, line {i}" for i in range(distance)]
+                        screens.append("\n".join(text))
+                        expected += [number + 1] * 3
+                    self.assertEqual(self._answers_to(screens, send="yes"), expected)
+                    # Without a look between prompts that are 2 to 20 lines apart, some stay
+                    # without an answer once older ones scroll out. None may get two.
+                    answers = self._answers_to(screens[::3], send="yes")
+                    if distance in range(2, 21):
+                        self.assertTrue(all(n <= i for i, n in enumerate(answers, 1)), answers)
+                    else:
+                        self.assertEqual(answers, list(range(1, 13)))
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_prompt_answered_by_hand_during_the_cooldown_gets_no_answer(self) -> None:
+        prompt = "Press Enter to continue"
+        for second in (prompt, f"Step 2: {prompt}"):
+            with self.subTest(second=second):
+                first = f"{prompt} y\nstep 1\n{second}"
+                screens = [prompt, first] + [f"{first} y\nstep 2"] * 5
+                self.assertEqual(self._answers_to(screens, send="y", seconds=4), [1] * 7)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_prompt_answered_by_hand_stays_answered_after_the_agent_worked(self) -> None:
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "confirm"
+            substring = "Proceed?"
+            timing = "immediate"
+            cooldown_seconds = 10
+            send = "y"
+            """
+        )
+        clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        first = "Step 1: Proceed?"
+        for revision, (screen, status) in enumerate(
+            (
+                (first, "idle"),
+                (f"{first} y\nStep 2: Proceed?", "idle"),
+                (f"{first} y\nStep 2: Proceed? y", "working"),
+                (f"{first} y\nStep 2: Proceed? y\nDone", "idle"),
+            )
+        ):
+            client.set_pane(
+                pane_id="w1:p1",
+                terminal_id="t1",
+                text=screen,
+                agent_status=status,
+                revision=revision,
+            )
+            engine.tick()
+            clock.advance(seconds=4)
+        clock.advance(seconds=20)
+        engine.tick()
+        self.assertEqual(len(client.sent), 1)
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_prompt_is_answered_again_once_the_answer_behind_it_is_gone(self) -> None:
+        prompt = "Press Enter to continue"
+        screens = [prompt, f"{prompt} y", prompt, f"{prompt} y"]
+        self.assertEqual(self._answers_to(screens, send="y"), [1, 1, 2, 2])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_new_answer_in_the_rules_is_not_sent_to_an_answered_prompt(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+
+        def config(send: str) -> Config:
+            return parse_config_text(
+                f"""
+                [[rules]]
+                id = "confirm"
+                substring = "Proceed?"
+                timing = "immediate"
+                cooldown_seconds = 10
+                send = "{send}"
+                """
+            )
+
+        engine = AutocmdEngine(config("y"), client, now_fn=clock)
+        for revision, (send, screen) in enumerate(
+            (
+                ("y", "Proceed?"),
+                ("y", "Proceed? y\nInstalling..."),
+                ("n", "Proceed? y\nInstalling..."),
+                ("n", "Proceed? y\nInstalling...\nProceed?"),
+            )
+        ):
+            engine.update_config(config(send))
+            client.set_pane(pane_id="w1:p1", terminal_id="t1", text=screen, revision=revision)
+            engine.tick()
+            clock.advance(seconds=20)
+        self.assertEqual([text for _, _, text in client.sent], ["y", "n"])
+
+    # Bugs caught: 0, False positives: 0
+    def test_a_limit_message_that_grows_is_not_taken_for_an_answered_prompt(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 6, 9, 0, 0, tzinfo=LA_TZ))
+        client = FakeHerdrClient()
+        cfg = parse_config_text(
+            """
+            [[rules]]
+            id = "limit"
+            substring = "Usage limit"
+            timing = "parse_reset"
+            send = "r"
+            """
+        )
+        engine = AutocmdEngine(cfg, client, now_fn=clock)
+        for revision, text in enumerate(("Usage limit", "Usage limit resets in 10m")):
+            client.set_pane(pane_id="w1:p1", terminal_id="t1", text=text, revision=revision)
+            engine.tick()
+        self.assertEqual(len(engine.pending_actions()), 1)
 
     # Bugs caught: 0, False positives: 0
     def test_a_new_prompt_after_two_menus_close_together_is_answered(self) -> None:
